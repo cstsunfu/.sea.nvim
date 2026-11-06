@@ -75,7 +75,8 @@ end
 if vim.g.feature_groups["enhance"] == true then
     plugins_configure.plugins_groups["enhance"] = {
         ["chatgpt"] = { enabled = false },
-        ["avante"] = { enabled = true },
+        ["avante"] = { enabled = not vim.g.herdr_plugin }, -- off inside herdr plugins: its <leader>a maps clash with herdr-nvim
+        ["herdr_nvim"] = { enabled = vim.g.herdr_plugin }, -- only in nvim started by a herdr plugin
         ["claude_code"] = { enabled = false },
         ["codecompanion"] = { enabled = true },
         ["session"] = { enabled = true },
@@ -145,7 +146,7 @@ if vim.g.feature_groups["beauty_vim"] == true then
         ["lualine"] = { enabled = true },
         ["bufferline"] = { enabled = true },
         ["web_devicons"] = { enabled = true },
-        ["dashboard"] = { enabled = true and not vim.g.neovide },
+        ["dashboard"] = { enabled = true and not vim.g.neovide and not vim.g.herdr_plugin },
         ["specs"] = { enabled = false and not vim.g.neovide },
     }
 end

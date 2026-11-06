@@ -197,9 +197,6 @@ plugin.mapping = function()
             end
         end)
 
-        if not silent then
-            vim.notify("Stopped all active LSP clients (including Copilot).", vim.log.levels.INFO)
-        end
     end
 
     -- Helper to stop inactive LSP clients.
@@ -217,7 +214,6 @@ plugin.mapping = function()
                 vim.lsp.stop_client(client.id)
             end
         end
-        vim.notify("Stopped all inactive LSP clients.", vim.log.levels.INFO)
     end
 
     -- Helper to start LSP for a specific buffer using Neovim 0.11+ native methods.
@@ -257,38 +253,23 @@ plugin.mapping = function()
     vim.api.nvim_create_user_command("LspStartCurrent", function()
         local lsp_success = start_lsp_for_buffer(0)
         local copilot_success = start_copilot_globally()
-        if lsp_success or copilot_success then
-            vim.notify("LSP start requested for current buffer (including Copilot).", vim.log.levels.INFO)
-        else
+        if not (lsp_success or copilot_success) then
             vim.notify("No configured LSP server for current filetype.", vim.log.levels.WARN)
         end
     end, { desc = "Start configured LSP clients for current buffer" })
 
-    -- Automatic LSP management based on idle time and focus.
+    -- Automatic LSP management based on idle time only.
     local idle_ms = 30 * 60 * 1000
     local idle_timer = vim.uv.new_timer()
     local lsp_suspended_by_idle = false
 
-    local function start_lsp_for_loaded_buffers(silent)
-        local started_any = false
-        for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-            if vim.api.nvim_buf_is_loaded(buf) then
-                if start_lsp_for_buffer(buf) then
-                    started_any = true
-                end
-            end
-        end
+    -- Resume only the current buffer. Servers for other loaded buffers stay stopped
+    -- after idle until they are reopened or started with :LspStartCurrent (;ls).
+    local function resume_lsp_for_current_buffer()
+        local started_any = start_lsp_for_buffer(0)
 
         if start_copilot_globally() then
             started_any = true
-        end
-
-        if not silent then
-            if started_any then
-                vim.notify("Requested LSP start for loaded buffers (including Copilot).", vim.log.levels.INFO)
-            else
-                vim.notify("No configured LSP server for loaded buffers.", vim.log.levels.WARN)
-            end
         end
 
         return started_any
@@ -298,9 +279,8 @@ plugin.mapping = function()
         if not lsp_suspended_by_idle then
             return
         end
-        start_lsp_for_loaded_buffers(true)
+        resume_lsp_for_current_buffer()
         lsp_suspended_by_idle = false
-        vim.notify("Resumed LSP clients after idle suspension.", vim.log.levels.INFO)
     end
 
     local function reset_idle_timer()
@@ -314,7 +294,6 @@ plugin.mapping = function()
             vim.schedule_wrap(function()
                 stop_all_lsp_clients(true)
                 lsp_suspended_by_idle = true
-                vim.notify("Stopped all LSP clients due to long idle.", vim.log.levels.INFO)
             end)
         )
     end
@@ -323,14 +302,6 @@ plugin.mapping = function()
         callback = function()
             maybe_resume_lsp_after_idle()
             reset_idle_timer()
-        end,
-    })
-
-    vim.api.nvim_create_autocmd("FocusLost", {
-        callback = function()
-            stop_all_lsp_clients(true)
-            lsp_suspended_by_idle = true
-            vim.notify("Stopped all LSP clients on focus lost.", vim.log.levels.INFO)
         end,
     })
 

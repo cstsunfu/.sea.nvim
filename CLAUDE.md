@@ -81,14 +81,14 @@ Leader: `;` / LocalLeader: `space`. The `'` key is remapped to `;` in normal/vis
 - Mason installs the binaries; `mason-lspconfig` runs with `automatic_enable = true`
 - **The per-server `autostart` field is documentation only**: it is stored in the config table, but Neovim 0.11 does not read it, and `automatic_enable = true` enables every installed server for its filetypes. Treat `;ls` / `:LspStartCurrent` as "start if not already running", not as the only way servers start
 - `filetype_servers` in the mapping section maps filetypes to server names for manual start
-- Clients stop after 30 min idle and on `FocusLost`; they resume on `FocusGained`/`BufEnter`
+- Clients stop after 30 min idle; they resume on `FocusGained`/`BufEnter`/`InsertEnter`, and only the current buffer is resumed (other loaded buffers stay stopped until reopened or `;ls`)
 - Neovim's own deprecation warnings are muted by `vim.deprecate = function() end` in `init.lua`
 
 ### Markdown rendering
 
 | Buffer | Renderer | Notes |
 |--------|----------|-------|
-| markdown files | `render-markdown.nvim` (`configure/render_markdown.lua`) | headings/bullets are left literal; code blocks/tables still render; skips `vim.b.large_buf` and `nofile` buffers; `render_modes` includes insert/visual |
+| markdown files | `render-markdown.nvim` (`configure/render_markdown.lua`) | headings/bullets are left literal; code blocks/tables still render; skips `vim.b.large_buf` and `nofile` buffers; `render_modes` is normal/command/terminal only, so insert and visual modes fall back to the raw source (rendering them made tables draw borders over the still visible `\|` and padding) |
 | Avante sidebar (`ft=Avante`) | `markview.nvim` + `markview-smart-tables.nvim` (`configure/avante.lua`) | tables wider than the sidebar are squeezed; render is skipped while the answer streams and re-run once idle |
 
 `headlines.nvim` is disabled (feature-frozen upstream). The custom markdown treesitter query lives in `lua/util/markdown_query.lua` and is installed by `configure/tree_sitter.lua`; markview rewrites the global markdown query when it attaches, so `configure/avante.lua` puts it back afterwards. Never inline that query again in two places.
@@ -121,10 +121,14 @@ conform.nvim runs on `BufWritePre`; **markdown is excluded** (prettier rewraps p
 
 ## Multi-instance Memory Strategy
 
-1. LSP clients stop on idle (30 min) and on `FocusLost`, and resume when the window regains focus.
+1. LSP clients stop on idle (30 min) and the current buffer resumes them on focus/buffer change.
 2. Server registration does not stop `mason-lspconfig` from enabling installed servers for their filetypes — check `:checkhealth vim.lsp` / `lua/configure/lsp_config/init.lua` before assuming a server is dormant.
 3. AI plugins (avante, codecompanion, copilot) are lazy-loaded and command/event-triggered.
 4. Markdown previewing (markview/render-markdown) is skipped for large buffers and only runs when a preview buffer is visible.
+
+## herdr plugin context
+
+When nvim is started by a herdr plugin (`HERDR_PLUGIN_ROOT` or `HERDR_PLUGIN_CONTEXT_JSON` set, e.g. the herdr-nvim sidebar or a herdr-gitview editor), `core/init.lua` sets `vim.g.herdr_plugin`. In that case `configure/herdr_nvim.lua` loads herdr-nvim (reusing the herdr plugin checkout when it can find one), while `avante` and `dashboard` stay unloaded. `configure/nvim_tree.lua` guards avante's global for that case. A plain nvim, including one in a normal herdr pane, is unaffected.
 
 ## Configuration Conventions
 

@@ -64,9 +64,9 @@ _G.diag_format = function(diagnostic)
     return diagnostic.message
 end
 
-vim.cmd(
-    [[autocmd! CursorHold * lua vim.diagnostic.open_float(nil, {focus=false, border = "rounded", format=_G.diag_format, header={ " Diagnostics", "DiagnosticHeader"}, suffix='' })]]
-)
+vim.cmd([[
+    autocmd! CursorHold * lua if #vim.diagnostic.get(0) > 0 then vim.diagnostic.open_float(nil, {focus=false, border = "rounded", format=_G.diag_format, header={ " Diagnostics", "DiagnosticHeader"}, suffix='' }) end
+]])
 
 -- just for debug
 function PrintDiagnostics(opts, bufnr, line_nr, client_id)

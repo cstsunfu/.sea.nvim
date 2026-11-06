@@ -11,7 +11,7 @@ M.setup = function()
     if os.getenv("GLOBAL_THEME") == "light" then
         themes.setting(themes.configs.material_light)
     else
-        themes.setting(themes.configs.material_palenight)
+        themes.setting(themes.configs.vscode_dark)
     end
 
     local user_setting = {

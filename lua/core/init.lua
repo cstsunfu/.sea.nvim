@@ -1,3 +1,11 @@
+-- True when this nvim was started by a herdr plugin (the herdr-nvim sidebar
+-- daemon, or herdr-gitview's editor). Plugin panes export HERDR_PLUGIN_ROOT and
+-- HERDR_PLUGIN_CONTEXT_JSON; a plain nvim in a normal herdr pane only gets
+-- HERDR_ENV/HERDR_PANE_ID. Such editors want no dashboard/avante and do want the
+-- herdr-nvim integration, so the plugin groups below switch on this flag.
+vim.g.herdr_plugin = (vim.env.HERDR_PLUGIN_ROOT or "") ~= ""
+    or (vim.env.HERDR_PLUGIN_CONTEXT_JSON or "") ~= ""
+
 vim.g.feature_groups = {
     default = true,
     lsp = "builtin", --"builtin" or "coc" or set to nil/false to disable lsp

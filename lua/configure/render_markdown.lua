@@ -22,10 +22,14 @@ plugin.core = {
             return vim.b[buf].large_buf == true or vim.bo[buf].buftype ~= ""
         end,
 
-        -- Render in insert/visual mode as well; otherwise entering either mode
-        -- clears every decoration in the buffer. anti_conceal below still
-        -- reveals the raw source on the cursor line.
-        render_modes = { "n", "c", "t", "i", "v", "V" },
+        -- Only the modes where 'concealcursor' equals "n" belong here. In
+        -- insert/visual mode the source is revealed but the extmarks are not,
+        -- so a table would draw its borders on top of the still visible '|'
+        -- and padding, i.e. look different every time the cursor enters it or a
+        -- region gets selected. Rendering only in normal/command/terminal mode
+        -- shows the raw source (pipe tables included) in those modes instead,
+        -- and the rendered view comes back when they are left.
+        render_modes = { "n", "c", "t" },
 
         -- Keep the literal '#' prefixes: no icons, backgrounds, borders or sign
         -- column. The heading text keeps its syntax highlighting.

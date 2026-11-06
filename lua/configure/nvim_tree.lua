@@ -103,7 +103,12 @@ plugin.mapping = function()
     local mappings = require("core.mapping")
 
     local function pre_set_nvim_tree()
-        local ai_win_id = _G.navigate_avante_window()
+        -- avante is not loaded when nvim runs as a herdr-nvim sidebar or a
+        -- herdr-gitview editor, so its global does not exist there.
+        local ai_win_id = { input = nil, output = nil, file = nil }
+        if _G.navigate_avante_window then
+            ai_win_id = _G.navigate_avante_window()
+        end
         local is_avante_open = ai_win_id.input or ai_win_id.output or ai_win_id.file
 
         local nvim_tree_view = require("nvim-tree.view")
