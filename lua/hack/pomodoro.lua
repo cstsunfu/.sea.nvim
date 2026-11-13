@@ -2,7 +2,7 @@ local M = {}
 local util = require("util.global")
 local json = require("util.json")
 local timer = nil
-M.dir_path = vim.g.HOME_PATH .. ".local/pomodoro"
+M.dir_path = vim.g.HOME_PATH .. "/.local/pomodoro"
 M.cur_proj = nil
 M.max_select_mru = 9
 M.pomo_minites = 25
@@ -83,6 +83,10 @@ local reset = function()
 end
 
 M.start_pomodoro = function()
+    -- Create the data dir on first use instead of at startup: a machine where
+    -- the pomodoro is never used does not get a stray ~/org/pomodoro.
+    vim.fn.mkdir(M.dir_path, "p")
+
     if M.reserve ~= nil then
         vim.notify(
             'There is Already a Pomodoro Clock Running on Project "'
@@ -121,7 +125,7 @@ M.start_pomodoro = function()
         table.remove(M.mru, idx)
     end
     table.insert(M.mru, 1, M.cur_proj)
-    timer = vim.loop.new_timer()
+    timer = vim.uv.new_timer()
     M.start_time = os.date("%H:%M", os.time())
     M.reserve = M.pomo_minites
 
@@ -233,21 +237,21 @@ M.create_mapping = function()
     mappings.register({
         mode = "n",
         key = { "<leader>", "o", "p", "s" },
-        action = ":lua require'user.pomodoro'.start_pomodoro()<cr>",
+        action = ":lua require'hack.pomodoro'.start_pomodoro()<cr>",
         short_desc = "Start Pomodoro Clock",
     })
 
     mappings.register({
         mode = "n",
         key = { "<leader>", "o", "p", "q" },
-        action = ":lua require'user.pomodoro'.stop_pomodoro()<cr>",
+        action = ":lua require'hack.pomodoro'.stop_pomodoro()<cr>",
         short_desc = "Quit Pomodoro Clock",
     })
 
     mappings.register({
         mode = "n",
         key = { "<leader>", "o", "p", "c" },
-        action = ":lua require'user.pomodoro'.cancel_pomodoro()<cr>",
+        action = ":lua require'hack.pomodoro'.cancel_pomodoro()<cr>",
         short_desc = "Cancel Pomodoro Clock",
     })
 end

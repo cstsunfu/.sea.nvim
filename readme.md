@@ -217,6 +217,7 @@ The main lifecycle commands are:
 | `:LspStartCurrent` | `;ls` | Start configured LSP clients for the current buffer |
 | `:LspStopAll` | `;lS` | Stop all active LSP clients |
 | `:LspStopInactive` | — | Stop clients that are not attached to loaded buffers |
+| `:CopilotToggle` | `;lC` | Load GitHub Copilot on first use, then toggle it on/off |
 | `:Mason` | `;lc` | Open Mason |
 
 ## Formatting

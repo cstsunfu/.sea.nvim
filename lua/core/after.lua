@@ -1,5 +1,5 @@
 -- special setting
-local timer = vim.loop.new_timer()
+local timer = vim.uv.new_timer()
 local hl_fun = require("util.highlight")
 timer:start(
     1000,

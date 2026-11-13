@@ -8,6 +8,30 @@ plugin.core = {
     end,
 
     config = function() -- Specifies code to run after this plugin is loaded
+        -- Mason installs pypi tools into a venv. Without `python3 -m venv`
+        -- (ensurepip) or with a python older than 3.10 (black, isort) every
+        -- attempt fails, so skip them there instead of erroring on each start.
+        local python_ok
+        local function has_python_venv()
+            if python_ok == nil then
+                -- vim.fn.system() raises E475 when the command is not
+                -- executable, and mason-tool-installer evaluates every
+                -- condition on each check, so guard before calling it: an
+                -- exception here aborts the whole install round (including the
+                -- tools that have nothing to do with python).
+                if vim.fn.executable("python3") == 0 then
+                    python_ok = false
+                else
+                    local ok = pcall(vim.fn.system, {
+                        "python3",
+                        "-c",
+                        "import ensurepip, sys; sys.exit(sys.version_info < (3, 10))",
+                    })
+                    python_ok = ok and vim.v.shell_error == 0
+                end
+            end
+            return python_ok
+        end
         -- Utilities for creating configurations
         require("mason-tool-installer").setup({
             -- a list of all tools you want to ensure are installed upon
@@ -17,13 +41,13 @@ plugin.core = {
                 { "golangci-lint", version = "v1.47.0" },
                 -- you can turn off/on auto_update per tool
                 { "stylua", auto_update = false },
-                "codespell",
+                { "codespell", condition = has_python_venv },
                 "sql-formatter",
-                "sqlfmt",
+                { "sqlfmt", condition = has_python_venv },
                 "prettierd",
-                "isort",
-                "black",
-                "clang-format",
+                { "isort", condition = has_python_venv },
+                { "black", condition = has_python_venv },
+                { "clang-format", condition = has_python_venv },
                 "eslint-lsp",
             },
 

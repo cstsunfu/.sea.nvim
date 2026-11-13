@@ -69,7 +69,24 @@ plugin.core = {
                 if bufname:match("/spu/") then
                     return
                 end
-                -- ...additional logic...
+                -- Skip when there is nothing to run: no installed formatter for
+                -- this filetype and no LSP formatter to fall back to. Otherwise
+                -- conform notifies an error on every save on machines where the
+                -- mason binaries (stylua, prettierd, isort, black, ...) are
+                -- missing.
+                local conform = require("conform")
+                if #conform.list_formatters(bufnr) == 0 then
+                    local has_lsp_formatter = false
+                    for _, client in ipairs(vim.lsp.get_clients({ bufnr = bufnr })) do
+                        if client:supports_method("textDocument/formatting") then
+                            has_lsp_formatter = true
+                            break
+                        end
+                    end
+                    if not has_lsp_formatter then
+                        return
+                    end
+                end
                 return { timeout_ms = 1200, lsp_format = "fallback" }
             end,
         })

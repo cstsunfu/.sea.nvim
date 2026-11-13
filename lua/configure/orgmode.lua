@@ -90,12 +90,12 @@ plugin.core = {
                         local date = string.format("%s: %s", task.type, task.time:to_string())
                         -- Linux
                         if vim.fn.executable("notify-send") == 1 then
-                            vim.loop.spawn(
+                            vim.uv.spawn(
                                 "notify-send",
                                 { args = { string.format("%s\n%s\n%s", title, subtitle, date) } }
                             )
                         elseif vim.fn.executable("terminal-notifier") == 1 then -- MacOS
-                            vim.loop.spawn(
+                            vim.uv.spawn(
                                 "terminal-notifier",
                                 { args = { "-title", title, "-subtitle", subtitle, "-message", date } }
                             )

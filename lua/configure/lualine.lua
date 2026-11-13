@@ -29,7 +29,7 @@ plugin.core = {
         })
 
         vim.g._current_time = os.date("%H:%M")
-        clock_timer = vim.loop.new_timer()
+        clock_timer = vim.uv.new_timer()
         clock_timer:start(
             1000,
             15000,

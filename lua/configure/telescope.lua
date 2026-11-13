@@ -55,7 +55,7 @@ plugin.core = {
 
             local max_size = 100000
             filepath = vim.fn.expand(filepath)
-            vim.loop.fs_stat(filepath, function(_, stat)
+            vim.uv.fs_stat(filepath, function(_, stat)
                 if not stat then
                     return
                 end
@@ -149,12 +149,24 @@ plugin.core = {
                     workspaces = {},
                 },
                 project = {
-                    base_dirs = {
-                        "~/.sea.nvim",
-                        "~/org",
-                        "~/.dotfiles",
-                        { "~/workspace", max_depth = 4 },
-                    },
+                    -- Only directories that exist here: a base dir missing on
+                    -- this machine (e.g. ~/org on a server) makes the project
+                    -- picker list nothing useful there.
+                    base_dirs = (function()
+                        local dirs = {}
+                        for _, dir in ipairs({
+                            "~/.sea.nvim",
+                            "~/org",
+                            "~/.dotfiles",
+                            { "~/workspace", max_depth = 4 },
+                        }) do
+                            local path = type(dir) == "table" and dir[1] or dir
+                            if vim.fn.isdirectory(vim.fn.expand(path)) == 1 then
+                                table.insert(dirs, dir)
+                            end
+                        end
+                        return dirs
+                    end)(),
                     hidden_files = true, -- default: false
                 },
                 -- TODO: switch fuzzy and exact, currently use the telescope-fzf-native
@@ -176,6 +188,17 @@ plugin.core = {
 
 plugin.mapping = function()
     local mappings = require("core.mapping")
+
+    -- ~/org/wiki is a personal wiki that does not exist on every machine; a
+    -- missing cwd would only open an empty picker.
+    _G.telescope_find_wiki = function()
+        local wiki = vim.fn.expand("~/org/wiki")
+        if vim.fn.isdirectory(wiki) == 0 then
+            vim.notify("Wiki directory not found: " .. wiki, vim.log.levels.WARN)
+            return
+        end
+        require("telescope.builtin").find_files({ cwd = wiki })
+    end
     mappings.register({
         mode = "n",
         key = { "<leader>", "f", "f" },
@@ -244,7 +267,7 @@ plugin.mapping = function()
     mappings.register({
         mode = "n",
         key = { "<leader>", "f", "w" },
-        action = "<cmd>lua require 'telescope.builtin'.find_files{ cwd = vim.g.HOME_PATH .. '/org/wiki'}<cr>",
+        action = "<cmd>lua _G.telescope_find_wiki()<cr>",
         short_desc = "Find Wiki",
         silent = true,
     })

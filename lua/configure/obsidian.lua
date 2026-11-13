@@ -15,7 +15,7 @@ plugin.core = {
 
     config = function() -- Specifies code to run after this plugin is loaded
         require("obsidian").setup({
-            dir = require("util.vault_search").vault,
+            dir = require("util.vault_search").dir(),
             new_notes_location = "current_dir",
             -- Daily notes: ~/MyKB/Daily/YYMMDD.md. Without `folder` they would go
             -- to notes_subdir (Draft/) because daily_note_path() falls back to it.
@@ -32,6 +32,15 @@ plugin.core = {
             notes_subdir = "Draft",
             --note_frontmatter_func = nil, -- disable note note_frontmatter_func
             disable_frontmatter = true, -- disable note note_frontmatter_func
+            -- Do not decorate the buffer. obsidian draws list bullets and
+            -- checkboxes as extmark conceals with a replacement character, but
+            -- render-markdown sets 'conceallevel' to 3 in normal mode, which
+            -- hides even replacement characters: the '-' / '*' markers became
+            -- invisible. The raw markdown is kept anyway (render-markdown's
+            -- heading/bullet rendering is off), so turn the decorations off.
+            ui = {
+                enable = false,
+            },
             -- Optional, key mappings.
             mappings = {
                 -- Overrides the 'gf' mapping to work on markdown/wiki links within your vault.

@@ -1,3 +1,4 @@
 lua/core/local.lua
 lazy-lock.json
 .claude/*
+.DS_Store

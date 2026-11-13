@@ -22,13 +22,24 @@ vim.cmd([[
 --}
 
 local signs = { Error = " ", Warn = " ", Hint = " ", Info = " " }
-for type, icon in pairs(signs) do
-    local hl = "DiagnosticSign" .. type
-    --vim.fn.sign_define(hl, { text = icon, texthl = hl, numhl = hl })
-    vim.fn.sign_define(hl, { text = icon, texthl = hl })
+-- Neovim 0.12 no longer applies sign_define() to diagnostic signs; the supported
+-- way (already available in 0.11) is the per-severity table of
+-- vim.diagnostic.config() below.
+local sign_severity = {
+    Error = vim.diagnostic.severity.ERROR,
+    Warn = vim.diagnostic.severity.WARN,
+    Hint = vim.diagnostic.severity.HINT,
+    Info = vim.diagnostic.severity.INFO,
+}
+local sign_text, sign_texthl = {}, {}
+for name, icon in pairs(signs) do
+    local severity = sign_severity[name]
+    sign_text[severity] = icon
+    sign_texthl[severity] = "DiagnosticSign" .. name
 end
 
 vim.diagnostic.config({
+    signs = { text = sign_text, texthl = sign_texthl },
     --signs = false,
     --underline = true,
     --update_in_insert = false,

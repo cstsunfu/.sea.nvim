@@ -84,7 +84,9 @@ plugin.mapping = function()
     _G.markdown_follow_link = function()
         local file_path = vim.fn.expand("%:p:h", nil, nil)
         local i, j = string.find(file_path, "MyKB")
-        if j ~= nil then
+        -- The obsidian plugin is disabled on machines without the vault, so
+        -- the command may not exist even inside a directory named MyKB.
+        if j ~= nil and vim.fn.exists(":ObsidianFollowLink") == 2 then
             vim.cmd("ObsidianFollowLink")
         else
             vim.cmd("normal vi(")

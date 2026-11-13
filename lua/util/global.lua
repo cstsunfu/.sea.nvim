@@ -1,5 +1,5 @@
 local func = {}
-local uv = vim.loop
+local uv = vim.uv
 
 -- highlight
 local hl_fun = require("util.highlight")

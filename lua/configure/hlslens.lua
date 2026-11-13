@@ -8,7 +8,7 @@ plugin.core = {
 
     config = function() -- Specifies code to run after this plugin is loaded
         require("hlslens").setup()
-        local timer = vim.loop.new_timer()
+        local timer = vim.uv.new_timer()
         timer:start(
             vim.g.after_schedule_time_start + 100,
             0,

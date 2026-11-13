@@ -27,10 +27,16 @@ plugin.core = {
             note_url = note_url .. "?token=" .. jupyter_token
         end
 
-        -- get current python interpreter path
-        local python_path = io.popen("which python"):read("*all")
-
-        python_path = string.gsub(python_path, "^(.-)%s*\n*$", "%1")
+        -- Current python interpreter: prefer `python`, fall back to `python3`
+        -- (many servers only ship python3). vim.fn.exepath is empty when the
+        -- binary is missing, unlike `which`, which errors on some systems.
+        local python_path = vim.fn.exepath("python")
+        if python_path == "" then
+            python_path = vim.fn.exepath("python3")
+        end
+        if python_path == "" then
+            python_path = "python3"
+        end
 
         require("jupynium").setup({
             --- For Conda environment named "jupynium",

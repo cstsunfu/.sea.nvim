@@ -38,13 +38,18 @@ if vim.g.feature_groups["default"] == true then
 end
 
 if vim.g.feature_groups["org_my_life"] == true then
+    -- The Obsidian vault is a personal directory that does not exist on every
+    -- machine. obsidian.nvim's setup() raises FileNotFoundError when it is
+    -- missing, and the bridge only makes sense next to that vault, so both
+    -- follow the vault instead of being always on.
+    local has_vault = require("util.vault_search").exists()
     plugins_configure.plugins_groups["org_my_life"] = {
         ["calendar"] = { enabled = false }, -- use the obsidian now
         ["vimwiki"] = { enabled = true },
         ["markdown"] = { enabled = true },
         ["vimtex"] = { enabled = true },
-        ["obsidian"] = { enabled = true },
-        ["obsidian_bridge"] = { enabled = true },
+        ["obsidian"] = { enabled = has_vault },
+        ["obsidian_bridge"] = { enabled = has_vault },
         ["glow"] = { enabled = true }, -- preview markdown in terminal
         ["markdown_code_edit"] = { enabled = true },
         ["markdown_preview"] = { enabled = true },

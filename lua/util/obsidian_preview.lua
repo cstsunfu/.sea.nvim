@@ -15,7 +15,7 @@
 --   4. Previews a scratch buffer holding the rewritten content, leaving the
 --      user's buffer unmodified, and mirrors edits into it for live refresh.
 
-local uv = vim.uv or vim.loop
+local uv = vim.uv
 
 local M = {}
 

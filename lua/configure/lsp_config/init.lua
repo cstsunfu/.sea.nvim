@@ -189,13 +189,14 @@ plugin.mapping = function()
             vim.lsp.stop_client(client.id)
         end
 
-        -- Gracefully disable Copilot using its command API.
-        pcall(function()
-            local cmd_ok, copilot_cmd = pcall(require, "copilot.command")
-            if cmd_ok and copilot_cmd.disable then
-                copilot_cmd.disable()
-            end
-        end)
+        -- Copilot is manual-only (:CopilotToggle); never require it from
+        -- here, or stopping LSP would pull the lazy plugin in. Disable it only
+        -- when it was actually started.
+        if package.loaded["copilot"] then
+            pcall(function()
+                require("copilot.command").disable()
+            end)
+        end
 
     end
 
@@ -231,16 +232,6 @@ plugin.mapping = function()
         return started
     end
 
-    -- Helper to start Copilot globally.
-    local function start_copilot_globally()
-        local copilot_ok, copilot_cmd = pcall(require, "copilot.command")
-        if copilot_ok and copilot_cmd.enable then
-            copilot_cmd.enable()
-            return true
-        end
-        return false
-    end
-
     -- Commands for manual LSP lifecycle control.
     vim.api.nvim_create_user_command("LspStopAll", function()
         stop_all_lsp_clients()
@@ -252,8 +243,8 @@ plugin.mapping = function()
 
     vim.api.nvim_create_user_command("LspStartCurrent", function()
         local lsp_success = start_lsp_for_buffer(0)
-        local copilot_success = start_copilot_globally()
-        if not (lsp_success or copilot_success) then
+        -- Copilot is not started here: it is manual-only (:CopilotToggle).
+        if not lsp_success then
             vim.notify("No configured LSP server for current filetype.", vim.log.levels.WARN)
         end
     end, { desc = "Start configured LSP clients for current buffer" })
@@ -266,13 +257,7 @@ plugin.mapping = function()
     -- Resume only the current buffer. Servers for other loaded buffers stay stopped
     -- after idle until they are reopened or started with :LspStartCurrent (;ls).
     local function resume_lsp_for_current_buffer()
-        local started_any = start_lsp_for_buffer(0)
-
-        if start_copilot_globally() then
-            started_any = true
-        end
-
-        return started_any
+        return start_lsp_for_buffer(0)
     end
 
     local function maybe_resume_lsp_after_idle()

@@ -163,7 +163,7 @@ plugin.setup = function(style)
     vim.cmd("hi clear Cursor")
 
     local hl_fun = require("util.highlight")
-    local timer = vim.loop.new_timer()
+    local timer = vim.uv.new_timer()
     timer:start(
         vim.g.after_schedule_time_start + 100,
         0,

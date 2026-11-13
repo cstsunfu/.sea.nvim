@@ -447,9 +447,9 @@ global_mapping.register({
 global_mapping.register({
     mode = "n",
     key = { "<leader>", "x" },
-    action = ":close<cr>",
+    action = ":bd<cr>",
     silent = true,
-    short_desc = "Close Current Window",
+    short_desc = "Close Current Buffer",
 })
 
 -- y yank

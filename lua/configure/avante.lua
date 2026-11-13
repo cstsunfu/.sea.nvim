@@ -22,7 +22,8 @@ plugin.core = {
         "hrsh7th/nvim-cmp", -- autocompletion for avante commands and mentions
         "ibhagwan/fzf-lua", -- for file_selector provider fzf
         "nvim-tree/nvim-web-devicons", -- or echasnovski/mini.icons
-        "zbirenbaum/copilot.lua", -- for providers='copilot'
+        -- copilot.lua is deliberately not a dependency: it starts its language
+        -- server on setup, and Copilot is manual-only (:CopilotToggle).
 
         {
             -- Renders the chat answer as markdown. avante registers the markdown

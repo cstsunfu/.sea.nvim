@@ -10,18 +10,25 @@ local M = {}
 -- Single source of truth for the vault, also used by lua/configure/obsidian.lua.
 M.vault = "~/MyKB"
 
-local function vault_dir()
+function M.dir()
     return (vim.fn.expand(M.vault):gsub("/+$", ""))
 end
 
+-- The vault is a personal directory that only exists on the machines it was
+-- created on. lua/core/plugins.lua disables the obsidian plugins where it is
+-- missing: obsidian.nvim's setup() throws FileNotFoundError otherwise.
+function M.exists()
+    return vim.fn.isdirectory(M.dir()) == 1
+end
+
 local function vault_relative(path)
-    return (path:gsub("^" .. vim.pesc(vault_dir() .. "/"), ""))
+    return (path:gsub("^" .. vim.pesc(M.dir() .. "/"), ""))
 end
 
 -- Every markdown file in the vault, as absolute paths.
 local function list_files()
     local ok, lines = pcall(vim.fn.systemlist, {
-        "rg", "--no-config", "--type=md", "--files", "--color=never", vault_dir(),
+        "rg", "--no-config", "--type=md", "--files", "--color=never", M.dir(),
     })
     if not ok then
         return {}
@@ -37,7 +44,7 @@ local function grep_content(query)
     local ok, lines = pcall(vim.fn.systemlist, {
         "rg", "--no-config", "--type=md", "--fixed-strings", "--smart-case",
         "--column", "--line-number", "--no-heading", "--with-filename",
-        "--color=never", "--max-count=5", "--", query, vault_dir(),
+        "--color=never", "--max-count=5", "--", query, M.dir(),
     })
     if not ok then
         return {}
@@ -68,6 +75,11 @@ local function make_entry(entry)
 end
 
 function M.pick()
+    if not M.exists() then
+        vim.notify("Obsidian vault not found: " .. M.dir(), vim.log.levels.WARN)
+        return
+    end
+
     local pickers = require("telescope.pickers")
     local finders = require("telescope.finders")
     local conf = require("telescope.config").values

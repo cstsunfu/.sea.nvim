@@ -8,9 +8,11 @@ plugin.core = {
     end,
 
     config = function() -- Specifies code to run after this plugin is loaded
-        local cat_cmd = "cat | lolcat -F 0.3"
-        if os.getenv("NO_LOLCAT") == "1" then
-            cat_cmd = nil
+        -- lolcat colours the preview; without it (servers) leave the preview
+        -- command empty instead of running a shell command that does not exist.
+        local cat_cmd = nil
+        if os.getenv("NO_LOLCAT") ~= "1" and vim.fn.executable("lolcat") == 1 then
+            cat_cmd = "cat | lolcat -F 0.3"
         end
         require("dashboard").setup({
             -- config
