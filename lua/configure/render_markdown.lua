@@ -1,5 +1,12 @@
 local plugin = {}
 
+-- The buffer render-markdown is drawing right now. `pipe_table.cell_offset`
+-- receives only the cell node, and a render can be for a window that is not
+-- current (a formula picture finishing while focus is elsewhere re-renders the
+-- markdown through api.render); measuring the current buffer then found no
+-- placement and drew that one pass with short borders.
+local render_buf
+
 -- Renders markdown files (headings, code blocks, tables, lists) in place.
 -- Replaces headlines.nvim, which has been feature-frozen since 2024 and only
 -- decorates headings.
@@ -10,6 +17,21 @@ plugin.core = {
         "nvim-treesitter/nvim-treesitter",
         "nvim-tree/nvim-web-devicons",
     },
+
+    config = function(_, opts)
+        require("render-markdown").setup(opts)
+        local api = require("render-markdown.api")
+        local render = api.render
+        api.render = function(ctx)
+            local prev = render_buf
+            render_buf = ctx and ctx.buf or nil
+            local ok, err = pcall(render, ctx)
+            render_buf = prev
+            if not ok then
+                error(err, 0)
+            end
+        end
+    end,
 
     opts = {
         file_types = { "markdown" },
@@ -60,6 +82,35 @@ plugin.core = {
         win_options = {
             conceallevel = { default = 2, rendered = 3 },
             concealcursor = { default = "", rendered = "nc" },
+        },
+
+        -- A formula's picture replaces its concealed source inside a table cell, so the
+        -- cell is narrower on screen than its text; render-markdown only knows the
+        -- conceals of treesitter. Tell it how many cells the pictures save (see
+        -- util.latex_math.cells_saved); the table is drawn again once they are placed.
+        pipe_table = {
+            cell_offset = function(ctx)
+                local ok, lm = pcall(require, "util.latex_math")
+                if not ok or not lm.cells_saved then
+                    return 0
+                end
+                local first_row, first_col, last_row, last_col = ctx.node:range()
+                if first_row ~= last_row then
+                    return 0
+                end
+                local buf = render_buf or vim.api.nvim_get_current_buf()
+                if not vim.api.nvim_buf_is_valid(buf) then
+                    return 0
+                end
+                local saved = lm.cells_saved(buf, first_row, first_col, last_col)
+                -- A picture is placed from the last scan, so while a cell is being
+                -- edited its range can still describe text that is gone. Never save
+                -- more cells than the cell has: render-markdown asserts that a
+                -- cell's width is not negative and raised "invalid table layout".
+                local line = vim.api.nvim_buf_get_lines(buf, first_row, first_row + 1, false)[1] or ""
+                local own = vim.fn.strdisplaywidth(line:sub(first_col + 1, last_col))
+                return -math.min(saved, own)
+            end,
         },
 
         debounce = 100,

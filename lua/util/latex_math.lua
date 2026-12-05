@@ -108,10 +108,8 @@ function M.available()
         return state.available
     end
     state.available = false
-    magick = (vim.fn.executable("magick") == 1 and "magick")
-        or (vim.fn.executable("convert") == 1 and "convert")
-        or false
-    if not magick or vim.fn.executable("latex") == 0 or vim.fn.executable("dvipng") == 0 then
+    local im = M.magick()
+    if not im or vim.fn.executable("latex") == 0 or vim.fn.executable("dvipng") == 0 then
         return false
     end
     if vim.fn.executable("kpsewhich") == 1 then
@@ -129,8 +127,14 @@ function M.available()
     return true
 end
 
---- ImageMagick's command ("magick" or "convert") once `available()` is true.
+--- ImageMagick's command ("magick", or "convert" from version 6), or nil. It is
+--- probed on its own: the mermaid and HTML renderers need it without TeX.
 function M.magick()
+    if magick == nil then
+        magick = (vim.fn.executable("magick") == 1 and "magick")
+            or (vim.fn.executable("convert") == 1 and "convert")
+            or false
+    end
     return magick or nil
 end
 
@@ -500,6 +504,8 @@ function M.job(buf, m)
         buf = buf,
         line = m.range[1],
         last = m.range[3],
+        col1 = m.range[2],
+        col2 = m.range[4],
         probe = probe,
     }
 end
@@ -724,6 +730,41 @@ local function notify()
     end
 end
 
+--- The formula the cursor is editing, per buffer: { row1, col1, row2, col2 }
+--- (1-based rows, 0-based byte columns, col2 exclusive) of a match's range. It
+--- is drawn as source text, never as a picture, from the moment the cursor is
+--- inside it in insert, replace or visual mode until the cursor leaves that
+--- range again — leaving insert mode alone does not bring the picture back,
+--- because a hand edit of the result often starts right there. See update_hold().
+local held = {}
+
+--- Modes in which the text is being edited and a picture would be in the way.
+---@param mode string vim.api.nvim_get_mode().mode
+local function editing_mode(mode)
+    local first = mode:sub(1, 1)
+    return first == "i" or first == "R" or first == "v" or first == "V" or first == "\22"
+end
+
+--- Whether the cursor is inside a match range. The end column itself counts as
+--- inside: it is where the cursor sits right after typing the closing `$` / `\]`,
+--- and that formula must not be drawn before the cursor moves away.
+local function contains(range, row, col)
+    if row < range[1] or row > range[3] then
+        return false
+    end
+    if row == range[1] and col < range[2] then
+        return false
+    end
+    if row == range[3] and col > range[4] then
+        return false
+    end
+    return true
+end
+
+local function same_range(a, b)
+    return a ~= nil and b ~= nil and a[1] == b[1] and a[2] == b[2] and a[3] == b[3] and a[4] == b[4]
+end
+
 --- How soon a queued formula is worth typesetting: 3 when it is on screen, 2
 --- when it is within a screen of the window, 1 when it only waits for idle time
 --- (`job.far`, the rest of a buffer that is shown), and 0 when it is not worth it
@@ -746,11 +787,26 @@ local function zone(job, views)
     end
     -- a formula is not typeset while it is being typed: every keystroke would
     -- start a render. Leaving insert mode rescans (see attach).
-    if vim.api.nvim_get_mode().mode:sub(1, 1) == "i" and vim.api.nvim_get_current_buf() == job.buf then
+    if editing_mode(vim.api.nvim_get_mode().mode) and vim.api.nvim_get_current_buf() == job.buf then
         local row = vim.api.nvim_win_get_cursor(0)[1]
         if row >= job.line and row <= job.last then
             return 0
         end
+    end
+    -- ... and a formula that is still held while its text is edited stays source
+    -- text until the cursor leaves it, whatever the mode. Only the job of the
+    -- held formula itself is dropped: the other formulas of the buffer still
+    -- typeset normally while the cursor sits in the held one.
+    local hold = held[job.buf]
+    if
+        hold
+        and vim.api.nvim_get_current_buf() == job.buf
+        and job.line == hold[1]
+        and job.last == hold[3]
+        and job.col1 == hold[2]
+        and job.col2 == hold[4]
+    then
+        return 0
     end
     local view = views[job.buf]
     if not view then
@@ -1116,20 +1172,53 @@ local function run_batch(mode, batch)
                             {},
                             step(function(pad)
                                 local uv = vim.uv or vim.loop
-                                for _, item in ipairs(made) do
-                                    if pad.code == 0 and uv.fs_rename(item.part, item.dest) then
-                                        seed_info(item.hit)
-                                        settle(item.job, item.hit)
-                                    else
-                                        vim.fn.delete(item.part)
-                                        settle(
-                                            item.job,
-                                            nil,
-                                            "magick failed: " .. vim.trim((pad.stderr or ""):sub(1, 200))
-                                        )
+                                local function accept(invisible)
+                                    for i, item in ipairs(made) do
+                                        if
+                                            pad.code == 0
+                                            and not invisible[i]
+                                            and uv.fs_rename(item.part, item.dest)
+                                        then
+                                            seed_info(item.hit)
+                                            settle(item.job, item.hit)
+                                        else
+                                            vim.fn.delete(item.part)
+                                            settle(
+                                                item.job,
+                                                nil,
+                                                invisible[i] and "the picture came out blank"
+                                                    or ("magick failed: " .. vim.trim((pad.stderr or ""):sub(1, 200)))
+                                            )
+                                        end
                                     end
+                                    finish()
                                 end
-                                finish()
+                                if pad.code ~= 0 then
+                                    return accept({})
+                                end
+                                -- A picture with no visible pixel would hide its formula and leave a
+                                -- blank gap: refuse it, so the source stays on screen. Measured in
+                                -- one ImageMagick process for the whole batch, before anything is
+                                -- installed in the cache.
+                                local probe = { magick }
+                                local paths = {}
+                                for _, item in ipairs(made) do
+                                    paths[#paths + 1] = item.part
+                                end
+                                vim.list_extend(probe, paths)
+                                vim.list_extend(probe, { "-format", "%[fx:maxima.a]\n", "info:" })
+                                run(
+                                    probe,
+                                    {},
+                                    step(function(ink)
+                                        local invisible, line = {}, 1
+                                        for value in (ink.stdout or ""):gmatch("%S+") do
+                                            invisible[line] = tonumber(value) == 0
+                                            line = line + 1
+                                        end
+                                        accept(invisible)
+                                    end)
+                                )
                             end)
                         )
                     end
@@ -1272,6 +1361,43 @@ local function grid_of(path)
     end
 end
 
+--- Cells that the inline formulas inside one stretch of a line save on screen: the
+--- source of a formula is concealed and its picture takes `cols` cells, so a row of a
+--- pipe table that holds one is shorter than its text says. render-markdown measures
+--- the text (it only knows the conceals of treesitter), which left the borders of the
+--- rows with formulas short of the others.
+---@param buf number
+---@param row number 0-based line
+---@param first number 0-based byte column the stretch starts at
+---@param last number 0-based byte column it ends before
+---@return number cells source cells minus picture cells (negative when the picture is wider)
+function M.cells_saved(buf, row, first, last)
+    local manager = M.managers and M.managers[buf]
+    if not manager then
+        return 0
+    end
+    local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+    local saved = 0
+    for _, p in pairs(manager.imgs) do
+        local r = p.opts and p.opts.range
+        local src = p.img and p.img.src
+        local cols = grid_of(src)
+        if
+            r
+            and cols
+            and p.opts.conceal
+            and path_mode(src) == "i"
+            and r[1] == row + 1
+            and r[3] == row + 1
+            and r[2] >= first
+            and r[4] <= last
+        then
+            saved = saved + vim.fn.strdisplaywidth(line:sub(r[2] + 1, r[4])) - cols
+        end
+    end
+    return saved
+end
+
 --- Delete the least recently used pictures until the cache is under `max_mb`.
 --- Runs once per session from attach(); a deleted picture is typeset again the
 --- next time a formula needs it.
@@ -1310,9 +1436,10 @@ end
 ---   the size is taken from it instead of being fitted by snacks, which would
 ---   widen a one-row image by two cells.
 function M.attach()
-    if not M.available() then
-        return
-    end
+    -- Deliberately not gated on M.available(): the same attach captures the snacks
+    -- inline managers that util.mermaid and util.html_block rescans through, and they
+    -- need no TeX. Without the toolchain snacks never reports a math match (`image.math`
+    -- is off), so the formula work below simply never runs.
     local doc = require("snacks.image.doc")
     if doc._sea_latex_math then
         return
@@ -1332,8 +1459,159 @@ function M.attach()
         return self
     end
 
+    -- render-markdown measures the cells of a pipe table from their text, but the source
+    -- of a formula is concealed and its picture is narrower (see cells_saved), so a table
+    -- with formulas is drawn again once its pictures are placed.
+    local uv = vim.uv or vim.loop
+    local table_seen, table_timers = {}, {} -- buf -> signature of the pictures; buf -> timer
+    local function table_signature(buf)
+        local manager = managers[buf]
+        local parts = {}
+        for _, p in pairs(manager and manager.imgs or {}) do
+            local r = p.opts and p.opts.range
+            local cols = grid_of(p.img and p.img.src)
+            if r and cols and path_mode(p.img.src) == "i" then
+                local line = vim.api.nvim_buf_get_lines(buf, r[1] - 1, r[1], false)[1] or ""
+                if line:find("^%s*|") then
+                    parts[#parts + 1] = ("%d:%d:%d"):format(r[1], r[2], cols)
+                end
+            end
+        end
+        table.sort(parts)
+        return table.concat(parts, ",")
+    end
+    local function sync_tables(buf)
+        if not vim.api.nvim_buf_is_valid(buf) or vim.bo[buf].filetype ~= "markdown" then
+            return
+        end
+        local signature = table_signature(buf)
+        if signature == (table_seen[buf] or "") then
+            return
+        end
+        table_seen[buf] = signature
+        local ok, api = pcall(require, "render-markdown.api")
+        if ok then
+            pcall(api.render, { buf = buf, event = "sea_formulas" })
+        end
+    end
+    local inline_update = inline.update
+    inline.update = function(self, ...)
+        local ret = inline_update(self, ...)
+        local buf = self.buf
+        local timer = table_timers[buf]
+        if not timer then
+            timer = uv.new_timer()
+            table_timers[buf] = timer
+        end
+        timer:stop()
+        timer:start(
+            400,
+            0,
+            vim.schedule_wrap(function()
+                pcall(sync_tables, buf)
+            end)
+        )
+        return ret
+    end
+
     local find = doc.find
     local prefetched, timers = {}, {} -- buf -> changedtick of the last whole-buffer scan; buf -> timer
+    local ranges = {} -- buf -> math ranges of the last scan, to see a cursor enter a formula without a scan
+    local hold_next = {} -- buf -> { row, col, tick }: the formula being edited when insert mode ended
+
+    --- The range of a formula at this position, from the last scan. Used when
+    --- the cursor is moved into a formula while in insert mode: no InsertEnter
+    --- fires for that, and a treesitter scan per keystroke is too much.
+    local function range_at(buf, row, col)
+        for _, r in ipairs(ranges[buf] or {}) do
+            if contains(r, row, col) then
+                return r
+            end
+        end
+    end
+
+    --- Decide which formula (if any) the cursor must not have a picture over.
+    --- Called with every scan's matches, before any of them is dropped: while
+    --- the cursor is inside a formula in insert, replace or visual mode its range
+    --- is held, and it stays held after the mode ends until the cursor leaves the
+    --- range.
+    ---
+    --- `opts` is the range that scan was made for (nil = the whole buffer).
+    --- snacks scans every window of the buffer separately, so a scan of a window
+    --- that does not show the cursor's line must not decide about that cursor (it
+    --- would release the hold of the window being edited). A formula is released
+    --- only when the cursor is really outside the stored range: a window scan can
+    --- start below the first line of a tall formula, and then the query does not
+    --- report it at all.
+    local function update_hold(buf, matches, opts)
+        if not vim.api.nvim_buf_is_valid(buf) then
+            return
+        end
+        local cur
+        if vim.api.nvim_get_current_buf() == buf then
+            local pos = vim.api.nvim_win_get_cursor(0)
+            cur = { pos[1], pos[2] }
+        end
+        if not cur then
+            -- this buffer is not current: its cursor cannot be judged here, and
+            -- a scan of it (another window on the same buffer) must not drop a
+            -- hold that a later scan will evaluate
+            return
+        end
+        if opts and opts.from and opts.to and (cur[1] < opts.from or cur[1] > opts.to) then
+            return
+        end
+
+        --- The range of the math match containing this position, in this scan.
+        local function at(row, col)
+            for _, m in ipairs(matches or {}) do
+                if m.type == "math" and contains(m.range, row, col) then
+                    return m.range
+                end
+            end
+        end
+
+        -- The text was changed in insert mode: the formula at the position
+        -- recorded when insert mode ended was being edited, even if no scan
+        -- caught the cursor while insert mode was on (the first scan runs 100 ms
+        -- after the last keystroke, and Esc can come sooner). Only that position
+        -- is confirmed, and only while the text is still the one that was edited.
+        local pending = hold_next[buf]
+        hold_next[buf] = nil
+        if pending then
+            if
+                pending.tick == vim.api.nvim_buf_get_changedtick(buf)
+                and pending.row == cur[1]
+                and math.abs(pending.col - cur[2]) <= 1 -- the cursor moves one left on InsertLeave
+            then
+                local range = at(pending.row, pending.col)
+                if range then
+                    held[buf] = range
+                    return
+                end
+            end
+        end
+
+        local found = at(cur[1], cur[2])
+        if editing_mode(vim.api.nvim_get_mode().mode) then
+            if found then
+                held[buf] = found -- follow the parse while the text changes
+            elseif held[buf] and not contains(held[buf], cur[1], cur[2]) then
+                held[buf] = nil
+            end
+            -- without a match at the cursor an existing hold stays: the scan may
+            -- simply not cover the whole formula, and the cursor has not left it
+            return
+        end
+        local hold = held[buf]
+        if hold then
+            if contains(hold, cur[1], cur[2]) then
+                held[buf] = found or hold -- refresh against the current parse
+            else
+                held[buf] = nil -- the cursor has left the formula: draw it again
+            end
+        end
+    end
 
     --- Typeset the rest of a shown buffer, nearest to the window first, once its
     --- visible formulas are done. snacks only scans the window; this scans the whole
@@ -1349,10 +1627,14 @@ function M.attach()
         end
         prefetched[buf] = tick
         find(buf, function(matches)
+            if not vim.api.nvim_buf_is_valid(buf) then
+                return
+            end
+            local hold = held[buf]
             local jobs = {}
             for _, m in ipairs(matches or {}) do
                 local job = m.type == "math" and M.job(buf, m)
-                if job and not M.lookup(job.stem) then
+                if job and not (hold and same_range(hold, m.range)) and not M.lookup(job.stem) then
                     job.far = true
                     jobs[#jobs + 1] = job
                 end
@@ -1394,13 +1676,121 @@ function M.attach()
         end
     end)
 
-    vim.api.nvim_create_autocmd("InsertLeave", {
-        group = vim.api.nvim_create_augroup("sea_latex_math", { clear = true }),
-        callback = function(ev)
-            local manager = managers[ev.buf]
-            if manager then
+    -- The formula being edited is kept as source text (update_hold). Entering
+    -- insert or visual mode inside it must take its picture away at once, before
+    -- a key is pressed; leaving the range must bring it back, whether the mode
+    -- has ended or not.
+    local group = vim.api.nvim_create_augroup("sea_latex_math", { clear = true })
+    local queued = {} -- buf -> true while a rescan is already scheduled
+    --- Ask for a rescan, at most once per buffer per event loop turn: several
+    --- events can arrive together (InsertLeave and ModeChanged, a burst of
+    --- CursorMoved) and each manager:update() parses the window again.
+    local function refresh(ev)
+        local buf = ev.buf
+        if queued[buf] or not managers[buf] then
+            return
+        end
+        queued[buf] = true
+        vim.schedule(function()
+            queued[buf] = nil
+            local manager = managers[buf]
+            if manager and vim.api.nvim_buf_is_valid(buf) then
                 manager:update()
             end
+        end)
+    end
+    --- There is nothing to take away when no picture of this buffer is placed;
+    --- the hold is then set by the next scan and zone() already keeps the
+    --- formula being typed out of a batch.
+    local function refresh_if_drawn(ev)
+        local manager = managers[ev.buf]
+        if manager and next(manager.imgs) then
+            refresh(ev)
+        end
+    end
+    local insert_tick = {} -- buf -> changedtick at InsertEnter, to tell an edit from a mode round trip
+    vim.api.nvim_create_autocmd("InsertEnter", {
+        group = group,
+        callback = function(ev)
+            insert_tick[ev.buf] = vim.api.nvim_buf_get_changedtick(ev.buf)
+            refresh_if_drawn(ev)
+        end,
+    })
+    vim.api.nvim_create_autocmd("InsertLeave", {
+        group = group,
+        callback = function(ev)
+            local tick = insert_tick[ev.buf]
+            insert_tick[ev.buf] = nil
+            local now = vim.api.nvim_buf_get_changedtick(ev.buf)
+            if tick and tick ~= now and vim.api.nvim_get_current_buf() == ev.buf then
+                -- The text was changed: the formula at this position was being
+                -- edited, and leaving insert mode is not the signal to draw it
+                -- (a hand edit often starts right there). The position and
+                -- changedtick are recorded because the scan that runs next may
+                -- already see a cursor that has moved on; only the formula at
+                -- this position, with this text, is confirmed.
+                local pos = vim.api.nvim_win_get_cursor(0)
+                local range = range_at(ev.buf, pos[1], pos[2])
+                if range then
+                    held[ev.buf] = range -- the last scan already knew it
+                else
+                    hold_next[ev.buf] = { row = pos[1], col = pos[2], tick = now }
+                end
+            end
+            refresh(ev)
+        end,
+    })
+    vim.api.nvim_create_autocmd("ModeChanged", {
+        group = group,
+        callback = function(ev)
+            local old = (ev.match or ""):match("^(.-):") or ""
+            if old:sub(1, 1) == "i" then
+                return -- the end of insert mode is handled by InsertLeave
+            end
+            local new = vim.api.nvim_get_mode().mode
+            if new == "v" or new == "V" or new == "\22" then
+                refresh_if_drawn(ev) -- entering visual mode over a picture
+            elseif held[ev.buf] then
+                refresh(ev) -- leaving visual mode: decide whether it is released
+            end
+        end,
+    })
+    --- Release a hold when the cursor has left it; take one when the cursor is
+    --- moved into a formula while insert or visual mode is already on (moving
+    --- into it does not fire InsertEnter). The check is synchronous and cheap:
+    --- the ranges come from the last scan, so no parse runs per keystroke. The
+    --- hold is cleared here, not in the scan, so a burst of movements schedules
+    --- one rescan instead of one per move.
+    local function cursor_moved(ev)
+        if vim.api.nvim_get_current_buf() ~= ev.buf then
+            return
+        end
+        local pos = vim.api.nvim_win_get_cursor(0)
+        local hold = held[ev.buf]
+        if hold then
+            if not contains(hold, pos[1], pos[2]) then
+                held[ev.buf] = nil
+                refresh(ev)
+            end
+        elseif editing_mode(vim.api.nvim_get_mode().mode) then
+            local range = range_at(ev.buf, pos[1], pos[2])
+            if range then
+                held[ev.buf] = range
+                refresh(ev)
+            end
+        end
+    end
+    vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "WinEnter", "BufEnter" }, {
+        group = group,
+        callback = cursor_moved,
+    })
+    vim.api.nvim_create_autocmd({ "BufWipeout", "BufDelete", "BufUnload" }, {
+        group = group,
+        callback = function(ev)
+            held[ev.buf] = nil
+            ranges[ev.buf] = nil
+            hold_next[ev.buf] = nil
+            insert_tick[ev.buf] = nil
         end,
     })
 
@@ -1432,13 +1822,40 @@ function M.attach()
     vim.api.nvim_create_autocmd("OptionSet", { group = theme_group, pattern = "background", callback = look_changed })
 
     doc.find = function(buf, cb, opts)
+        -- No TeX on this machine: formulas stay source text. Scanning them would
+        -- only count, prefetch and queue work that can never run; mermaid and
+        -- html_block wrap this same function and are unaffected.
+        if not M.available() then
+            return find(buf, cb, opts)
+        end
         return find(buf, function(matches)
+            if not vim.api.nvim_buf_is_valid(buf) then
+                return -- the buffer went away while this scan was parsing
+            end
+            -- the ranges are used to see the cursor enter a formula without a
+            -- parse; a scan of another window may cover only part of the buffer,
+            -- so only a scan that covers the cursor's line may replace them
+            local cur
+            if vim.api.nvim_get_current_buf() == buf then
+                cur = vim.api.nvim_win_get_cursor(0)[1]
+            end
+            if not opts or not opts.from or not opts.to or (cur and cur >= opts.from and cur <= opts.to) then
+                local math_ranges = {}
+                for _, m in ipairs(matches or {}) do
+                    if m.type == "math" then
+                        math_ranges[#math_ranges + 1] = m.range
+                    end
+                end
+                ranges[buf] = math_ranges
+            end
+            update_hold(buf, matches, opts)
+            local hold = held[buf]
             local ret, jobs = {}, {}
             local off = M.over_limit(buf)
             for _, m in ipairs(matches or {}) do
                 if m.type ~= "math" then
                     ret[#ret + 1] = m
-                elseif not off then
+                elseif not off and not (hold and same_range(hold, m.range)) then
                     local job = M.job(buf, m)
                     local hit = job and M.lookup(job.stem)
                     if hit then

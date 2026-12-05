@@ -28,7 +28,7 @@ M.limits = {
     max_blocks = 40, -- a buffer with more blocks is left as source
 }
 
-local VERSION = "1" -- bump to invalidate every cached picture
+local VERSION = "2" -- bump to invalidate every cached picture
 local SCALE = 2 -- device pixels per CSS pixel
 local TIMEOUT_MS = 30000
 local MAX_LINES = 400 -- longest block looked for
@@ -41,13 +41,26 @@ local util = require("util.image_util")
 local lm = require("util.latex_math")
 
 local queue -- created by attach(): util.render_queue
+-- Required at module level, not inside attach(): the doc.find wrapper below
+-- closes over this name (see util/mermaid.lua for the failure it prevents).
+local hold = require("util.block_hold")
+-- Set once no browser can be found anywhere: the worker said it cannot draw and
+-- there is no local Chrome either. A missing dependency is not a per-block
+-- failure, so blocks then stay source text without a note for each one.
+local browserless = false
 
 local chrome_path
---- The Chrome to use, or false. Looked up once.
+--- The Chrome to use, or false. Looked up once, in the same order as the shared
+--- render worker (util/render_worker.js): the same browser must be found on both
+--- sides, otherwise a Chrome only the worker can start would never be used.
+--- Environment first, then PATH, then where this system installs it — a browser
+--- the package manager put on PATH is found everywhere, the extra places below
+--- are only what that system does not put on PATH.
 local function chrome()
     if chrome_path == nil then
         chrome_path = false
-        for _, candidate in ipairs({ vim.env.PUPPETEER_EXECUTABLE_PATH, vim.env.CHROME_PATH }) do
+        for _, name in ipairs({ "SEA_CHROME", "PUPPETEER_EXECUTABLE_PATH", "CHROME_PATH" }) do
+            local candidate = vim.env[name]
             if type(candidate) == "string" and candidate ~= "" and vim.fn.executable(candidate) == 1 then
                 chrome_path = candidate
                 break
@@ -69,13 +82,42 @@ local function chrome()
                 end
             end
         end
+        if not chrome_path then
+            local system = {}
+            if vim.fn.has("mac") == 1 then
+                system = {
+                    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                }
+            elseif vim.fn.has("win32") == 1 then
+                for _, root in ipairs({ vim.env.ProgramFiles, vim.env["ProgramFiles(x86)"], vim.env.LOCALAPPDATA }) do
+                    if root and root ~= "" then
+                        system[#system + 1] = root .. "\\Google\\Chrome\\Application\\chrome.exe"
+                        system[#system + 1] = root .. "\\Chromium\\Application\\chrome.exe"
+                    end
+                end
+            end
+            for _, candidate in ipairs(system) do
+                if vim.fn.executable(candidate) == 1 then
+                    chrome_path = candidate
+                    break
+                end
+            end
+        end
     end
     return chrome_path
 end
 
---- Whether blocks can be rendered: a Chrome and ImageMagick (checked by latex_math).
+--- Whether blocks can be rendered: ImageMagick, and a browser that is either on
+--- this machine (chrome()) or one the shared worker can start on its own (a
+--- Chromium that puppeteer downloaded is not on PATH, and the worker finds it
+--- through puppeteer). Without any browser each block is refused with a note
+--- instead of silently staying source text.
 function M.available()
-    return chrome() ~= false and lm.available() and lm.magick() ~= nil
+    if not lm.magick() then
+        return false
+    end
+    return chrome() ~= false or vim.fn.executable("node") == 1
 end
 
 local cache_path
@@ -180,8 +222,56 @@ function M.blocks(buf)
     return blocks
 end
 
+--- Drop the blank lines inside the blocks of `buf`. markdown-preview.nvim
+--- parses the page with markdown-it, which follows CommonMark: a raw HTML block
+--- ends at the first blank line, so the rest of a diagram is read as Markdown —
+--- a line such as `  <text ...>label</text>` becomes a paragraph, and an unknown
+--- `<p>` inside an `<svg>` draws nothing, so the labels disappear. This renderer
+--- reads a block up to its closing tag, so a preview copy of the same file must
+--- not keep those blank lines (they are whitespace only). Used by
+--- util.obsidian_preview for the scratch buffer it hands to markdown-preview.
+--- Elements whose text keeps its whitespace. A blank line inside one is content.
+--- markdown-it still ends a raw HTML block at a blank line, so inside <pre> the
+--- line is replaced by an HTML comment: it renders as the same blank line (the
+--- browser shows nothing for it) while the block stays one block. A <textarea>
+--- shows its content as text, comment and all, so its blank lines are kept and
+--- the block may end there — showing the content as written wins there.
+local KEEP_WHITESPACE = { pre = true, textarea = true }
+
+function M.compact(buf)
+    local blocks = M.blocks(buf)
+    -- backwards: deleting lines of a later block never moves an earlier one
+    for i = #blocks, 1, -1 do
+        local b = blocks[i]
+        local body = vim.api.nvim_buf_get_lines(buf, b.first - 1, b.last, false)
+        local kept, open = {}, {}
+        for _, line in ipairs(body) do
+            local pre = (open.pre or 0) > 0
+            local textarea = (open.textarea or 0) > 0
+            if line:find("%S") ~= nil then
+                kept[#kept + 1] = line
+            elseif pre then
+                kept[#kept + 1] = "<!-- -->" -- a blank line inside <pre>
+            elseif textarea then
+                kept[#kept + 1] = line
+            end
+            local lower = line:lower()
+            for tag in pairs(KEEP_WHITESPACE) do
+                local _, opens = lower:gsub("<" .. tag .. "[%s>]", "")
+                local _, closes = lower:gsub("</" .. tag .. "%s*>", "")
+                open[tag] = math.max(0, (open[tag] or 0) + opens - closes)
+            end
+        end
+        if #kept ~= #body then
+            vim.api.nvim_buf_set_lines(buf, b.first - 1, b.last, false, kept)
+        end
+    end
+    scans[buf] = nil -- the ranges above no longer describe the text
+end
+
 ---@class sea.html.Job
 ---@field stem string
+---@field shot string
 ---@field text string
 ---@field width number CSS px the block is laid out at
 ---@field ink string
@@ -202,12 +292,23 @@ function M.job(buf, block)
     local cell_w, cell_h = util.cell_size()
     local room = util.room(buf, vim.fn.win_findbuf(buf)) or 100
     local cols = math.max(20, math.min(room, math.floor(M.limits.max_width * SCALE / cell_w)))
-    local width = math.floor(cols * cell_w / SCALE) -- whole cells: width x SCALE = cols x cell_w
+    -- Quantise the layout width: a font zoom changes the cell size and the column
+    -- count together, so the same page comes out a few pixels wider or narrower and
+    -- would miss its cached screenshot. Whole cells absorb the remainder anyway.
+    local width = math.max(8, math.floor(cols * cell_w / SCALE / 8) * 8)
     local ink = lm.ink()
-    local stem =
-        vim.fn.sha256(table.concat({ VERSION, width, SCALE, cell_w, cell_h, ink, block.text }, "\n")):sub(1, 20)
+    local key = table.concat({ VERSION, width, SCALE, ink, block.text }, "\n")
+    -- The cap only decides whether the padded picture may be made at all (pad, and
+    -- lookup for a picture made under another terminal), so every terminal shares
+    -- one picture; the empty field keeps the stems of the existing cache.
+    local stem = vim.fn.sha256(table.concat({ key, cell_w, cell_h, "" }, "\n")):sub(1, 20)
+    -- The page Chrome draws depends on the layout width and the look, not on the
+    -- terminal's cell size: a font zoom can pad the same cropped page into the new
+    -- cells instead of starting Chrome again.
+    local shot = vim.fn.sha256(key):sub(1, 20)
     return {
         stem = stem,
+        shot = shot,
         text = block.text,
         width = width,
         ink = ink,
@@ -272,7 +373,10 @@ local function wanted(job)
     end
     for _, win in ipairs(vim.fn.win_findbuf(job.buf)) do
         local info = vim.fn.getwininfo(win)[1]
-        if info and job.line >= info.topline - 40 and job.last <= info.botline + 40 then
+        -- The block's first line, like util.mermaid: a block taller than the window
+        -- (a large card) would otherwise never be drawn while its top is on screen —
+        -- `job.last` only came within reach after scrolling near the end.
+        if info and job.line >= info.topline - 40 and job.line <= info.botline + 40 then
             return true
         end
     end
@@ -311,95 +415,182 @@ local function page(job)
 end
 
 local function run(job, done)
+    if browserless then
+        -- no browser on either path: jobs queued before that was known do not
+        -- each start a Node process or write a page of their own
+        return done(nil, "no browser")
+    end
     local work = vim.fn.tempname()
     vim.fn.mkdir(work, "p")
     local function finish(hit, reason)
         vim.fn.delete(work, "rf")
         done(hit, reason)
     end
-    local fd = io.open(work .. "/p.html", "w")
-    if not fd then
-        return finish(nil, "cannot write the block")
-    end
-    fd:write(page(job), "\n")
-    fd:close()
-
-    local binary = chrome()
-    local lines = job.last - job.line + 1
-    local height = math.min(4000, math.max(600, 60 * lines + 300)) -- CSS px; cropped afterwards
-    local cmd = lm.lowprio()
-    vim.list_extend(cmd, {
-        binary,
-        binary:find("headless%-shell") and "--headless" or "--headless=new",
-        "--disable-gpu",
-        "--hide-scrollbars",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-extensions",
-        "--disable-background-networking",
-        "--disable-sync",
-        "--disable-dev-shm-usage",
-        "--user-data-dir=" .. work .. "/profile",
-        "--force-device-scale-factor=" .. SCALE,
-        "--default-background-color=00000000",
-        ("--window-size=%d,%d"):format(job.width, height),
-        "--screenshot=" .. work .. "/shot.png",
-        "file://" .. work .. "/p.html",
-    })
-    -- Chrome refuses to start as root without this; the page can neither run script
-    -- nor load anything (content security policy above)
-    if ((vim.uv or vim.loop).os_get_passwd() or {}).uid == 0 then
-        table.insert(cmd, #cmd, "--no-sandbox")
-    end
-
     local magick = lm.magick()
-    local ok = pcall(vim.system, cmd, { text = true, timeout = TIMEOUT_MS }, function(out)
-        vim.schedule(function()
-            if not png_size(work .. "/shot.png") then
-                return finish(nil, (out.signal or 0) ~= 0 and "Chrome timed out" or "Chrome made no picture")
-            end
-            -- crop to the block, then pad to whole cells so nothing is rescaled
-            local trim = lm.lowprio()
-            vim.list_extend(trim, { magick, work .. "/shot.png", "-trim", "+repage", work .. "/trim.png" })
-            vim.system(trim, { text = true, timeout = TIMEOUT_MS }, function(t)
-                vim.schedule(function()
-                    local w, h = png_size(work .. "/trim.png")
-                    if t.code ~= 0 or not w then
-                        return finish(nil, "the block is empty")
-                    end
-                    local cols, rows = math.ceil(w / job.cell_w), math.ceil(h / job.cell_h)
-                    if rows > MAX_ROWS then
-                        return finish(nil, "the block is too tall")
-                    end
-                    local dest = ("%s/hb-%s.hc%dr%d.png"):format(cache_dir(), job.stem, cols, rows)
-                    local pad = lm.lowprio()
-                    vim.list_extend(pad, {
-                        magick,
-                        work .. "/trim.png",
-                        "-background",
-                        "none",
-                        "-gravity",
-                        "NorthWest",
-                        "-extent",
-                        ("%dx%d"):format(cols * job.cell_w, rows * job.cell_h),
-                        work .. "/out.png",
-                    })
-                    vim.system(pad, { text = true, timeout = TIMEOUT_MS }, function(p)
-                        vim.schedule(function()
-                            if p.code == 0 and (vim.uv or vim.loop).fs_rename(work .. "/out.png", dest) then
-                                finish({ path = dest, cols = cols, rows = rows })
-                            else
-                                finish(nil, "cannot store the picture")
-                            end
-                        end)
-                    end)
-                end)
+    local trimmed = work .. "/trim.png"
+    local shot_file = cache_dir() .. "/shot-" .. job.shot .. ".png"
+
+    --- Pad the cropped block to whole cells so nothing is rescaled.
+    local function pad()
+        local w, h = png_size(trimmed)
+        local cols, rows = math.ceil(w / job.cell_w), math.ceil(h / job.cell_h)
+        if rows > MAX_ROWS then
+            return finish(nil, "the block is too tall")
+        end
+        -- The padded picture is the block's area on screen in pixels; where the
+        -- terminal caps picture size (util.image_util.pixel_cap) it would be
+        -- dropped and leave a blank gap, so the source stays instead.
+        local cap = util.pixel_cap()
+        if cap and cols * job.cell_w * rows * job.cell_h > cap then
+            return finish(nil, "the block is too large to show here")
+        end
+        local dest = ("%s/hb-%s.hc%dr%d.png"):format(cache_dir(), job.stem, cols, rows)
+        local cmd = lm.lowprio()
+        vim.list_extend(cmd, {
+            magick,
+            trimmed,
+            "-background",
+            "none",
+            "-gravity",
+            "NorthWest",
+            "-extent",
+            ("%dx%d"):format(cols * job.cell_w, rows * job.cell_h),
+            work .. "/out.png",
+        })
+        vim.system(cmd, { text = true, timeout = TIMEOUT_MS }, function(p)
+            vim.schedule(function()
+                -- A rename only works within one filesystem (the work dir is in the
+                -- system temp dir, tmpfs on Linux); copy beside the target first.
+                local uv = vim.uv or vim.loop
+                local stage = dest .. "." .. uv.os_getpid() .. ".part"
+                if p.code == 0 and uv.fs_copyfile(work .. "/out.png", stage) and uv.fs_rename(stage, dest) then
+                    finish({ path = dest, cols = cols, rows = rows })
+                else
+                    pcall(uv.fs_unlink, stage)
+                    finish(nil, "cannot store the picture")
+                end
             end)
         end)
-    end)
-    if not ok then
-        finish(nil, "cannot start Chrome")
     end
+
+    --- Crop the shot to the block; the same pass reports the strongest alpha, so a
+    --- block that drew nothing is refused instead of hiding its source behind a
+    --- blank picture.
+    local function crop(shot)
+        local trim = lm.lowprio()
+        vim.list_extend(trim, {
+            magick,
+            shot,
+            "-trim",
+            "+repage",
+            "-write",
+            trimmed,
+            "-format",
+            "%[fx:maxima.a]\n",
+            "-write",
+            "info:",
+            "null:",
+        })
+        vim.system(trim, { text = true, timeout = TIMEOUT_MS }, function(t)
+            vim.schedule(function()
+                local w = png_size(trimmed)
+                if t.code ~= 0 or not w or (tonumber((t.stdout or ""):match("%S+")) or 0) == 0 then
+                    return finish(nil, "the block is empty")
+                end
+                -- keep the cropped page: it does not depend on the cell size, so a
+                -- font zoom pads it again instead of starting Chrome
+                pcall((vim.uv or vim.loop).fs_copyfile, trimmed, shot_file)
+                pad()
+            end)
+        end)
+    end
+
+    --- Shoot the block with a Chrome of our own, then crop it to its ink. Used
+    --- when the shared worker cannot be reached.
+    local function shoot()
+        -- Probe before writing anything: with no browser on either path this is
+        -- the missing dependency, not this block's fault.
+        local binary = chrome()
+        if not binary then
+            browserless = true
+            return finish(nil, "no browser")
+        end
+        local fd = io.open(work .. "/p.html", "w")
+        if not fd then
+            return finish(nil, "cannot write the block")
+        end
+        fd:write(page(job), "\n")
+        fd:close()
+
+        local lines = job.last - job.line + 1
+        local height = math.min(4000, math.max(600, 60 * lines + 300)) -- CSS px; cropped afterwards
+        local cmd = lm.lowprio()
+        vim.list_extend(cmd, {
+            binary,
+            binary:find("headless%-shell") and "--headless" or "--headless=new",
+            "--disable-gpu",
+            "--hide-scrollbars",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--disable-dev-shm-usage",
+            "--user-data-dir=" .. work .. "/profile",
+            "--force-device-scale-factor=" .. SCALE,
+            "--default-background-color=00000000",
+            ("--window-size=%d,%d"):format(job.width, height),
+            "--screenshot=" .. work .. "/shot.png",
+            "file://" .. work .. "/p.html",
+        })
+        -- Chrome refuses to start as root without this; the page can neither run script
+        -- nor load anything (content security policy above)
+        if ((vim.uv or vim.loop).os_get_passwd() or {}).uid == 0 then
+            table.insert(cmd, #cmd, "--no-sandbox")
+        end
+
+        local ok = pcall(vim.system, cmd, { text = true, timeout = TIMEOUT_MS }, function(out)
+            vim.schedule(function()
+                if not png_size(work .. "/shot.png") then
+                    return finish(nil, (out.signal or 0) ~= 0 and "Chrome timed out" or "Chrome made no picture")
+                end
+                crop(work .. "/shot.png")
+            end)
+        end)
+        if not ok then
+            finish(nil, "cannot start Chrome")
+        end
+    end
+
+    --- Ask the shared worker: one Node process and one Chrome serve every Neovim
+    --- on the machine. Without it, a Chrome is started here for this block.
+    local function through_worker()
+        require("util.render_worker").request({
+            kind = "html",
+            html = page(job),
+            width = job.width,
+            scale = SCALE,
+            out = work .. "/shot.png",
+            timeout = TIMEOUT_MS,
+        }, function(ok, err, delivered)
+            vim.schedule(function()
+                if ok and png_size(work .. "/shot.png") then
+                    return crop(work .. "/shot.png")
+                end
+                if delivered then
+                    return finish(nil, (err or "Chrome made no picture"):sub(1, 200))
+                end
+                shoot()
+            end)
+        end)
+    end
+
+    -- A font zoom changes the cell size but not the page: reuse the cropped shot.
+    local uv = vim.uv or vim.loop
+    if uv.fs_stat(shot_file) and uv.fs_copyfile(shot_file, trimmed) then
+        return pad()
+    end
+    through_worker()
 end
 
 local ns_err = vim.api.nvim_create_namespace("sea_html_block_error")
@@ -422,9 +613,15 @@ function M.attach()
         return
     end
     doc._sea_html = true
-    queue = require("util.render_queue").new({ run = run, wanted = wanted })
+    queue = require("util.render_queue").new({
+        run = run,
+        wanted = wanted,
+        cache = { dir = cache_dir, prefix = "hb", lookup = M.lookup },
+    })
+    hold.setup()
     vim.defer_fn(function()
         pcall(util.trim, cache_dir(), "hb-", 100)
+        pcall(util.trim, cache_dir(), "shot-", 50)
     end, 5000)
     util.conceal_block_lines()
 
@@ -455,6 +652,11 @@ function M.attach()
                 return cb(matches)
             end
             local blocks = M.blocks(buf)
+            local ranges = {}
+            for _, b in ipairs(blocks) do
+                ranges[#ranges + 1] = { first = b.first, last = b.last }
+            end
+            hold.note(buf, ranges, opts, "html")
             if #blocks == 0 then
                 return cb(matches)
             end
@@ -478,7 +680,13 @@ function M.attach()
             local from, to = opts and opts.from, opts and opts.to
             pcall(vim.api.nvim_buf_clear_namespace, buf, ns_err, 0, -1)
             for _, b in ipairs(blocks) do
-                if not off and not (from and to and (b.last < from or b.first > to)) then
+                if
+                    not off
+                    -- the cursor is inside this block in insert/visual mode, or was
+                    -- when that mode ended: keep the source, not the picture
+                    and not hold.hidden(buf, b.first, b.last)
+                    and not (from and to and (b.last < from or b.first > to))
+                then
                     local job = M.job(buf, b)
                     local hit = job and M.lookup(job.stem)
                     if hit then
@@ -492,7 +700,10 @@ function M.attach()
                             range = { b.first, 0, b.last, b.last_len },
                             pos = { b.first, 0 },
                         }
-                    elseif job then
+                    elseif job and not browserless then
+                        -- (browserless: no browser on either path — every block would
+                        -- fail the same way, so they stay source text without a note
+                        -- each; pictures cached earlier still show above)
                         local reason = M.failed(job.stem)
                         if reason then
                             pcall(vim.api.nvim_buf_set_extmark, buf, ns_err, b.first - 1, 0, {
@@ -522,7 +733,9 @@ function M.attach()
             return ret
         end
         local cols, rows = path:match("%.hc(%d+)r(%d+)%.png$")
-        if not (cols and ret and ret.loc) then
+        -- No range: a hover float, not a picture anchored to text (see
+        -- util/mermaid.lua); it sizes itself from this state.
+        if not (cols and ret and ret.loc and self.opts.range) then
             return ret
         end
         cols, rows = tonumber(cols), tonumber(rows)

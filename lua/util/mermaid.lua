@@ -30,9 +30,10 @@ local M = {}
 
 local TIMEOUT_MS = 60000 -- a diagram that takes longer than this is given up
 local MAX_BLOCKS = 40 -- a buffer with more diagrams than this is left as source
-local VERSION = "2" -- bump to invalidate every cached picture
+local VERSION = "5" -- bump to invalidate every cached picture
 local PAGE_PX = 800 -- mmdc's default page width: a wider diagram is fitted into it
 local MIN_SCALE, MAX_SCALE = 2, 5 -- browser device scale
+local MAX_PIXELS = 12 * 1000 * 1000 -- a picture is never enlarged past this many pixels (4 bytes each once decoded)
 local FONT =
     '"PingFang SC","Hiragino Sans GB","Noto Sans CJK SC","Microsoft YaHei",-apple-system,"Helvetica Neue",Arial,sans-serif'
 
@@ -40,6 +41,10 @@ local util = require("util.image_util")
 local lm = require("util.latex_math")
 
 local queue -- created by attach(): util.render_queue
+-- Required at module level, not inside attach(): the doc.find wrapper below
+-- closes over this name, and a module state written by hand once left the
+-- closure reading a global `hold` (attempt to index global 'hold').
+local hold = require("util.block_hold")
 
 --- Whether `mmdc` exists. Without a browser mermaid-cli tries to download one when
 --- it runs; here that is a failure with a clear message, so no download is ever
@@ -139,6 +144,36 @@ local function wanted_cols(width, room)
     return room -- the default: the whole page width
 end
 
+--- Limits of a diagram that has no width in its fence; tunable from lua/core/local.lua with
+--- require("util.mermaid").limits. `height` is the fraction of the window it may fill, and
+--- `min_cols` the narrowest it is made to satisfy that. A mermaid page is 784 CSS px wide, so the
+--- text of a diagram is as tall as an editor row at about 98 cells and 80% of that at 80 cells,
+--- so 100 cells read like the text around it and anything narrower is too small. The width
+--- therefore wins over the height: a tall flowchart is taller than the window and is scrolled
+--- through.
+M.limits = { height = 0.7, min_cols = 100 }
+
+--- Tallest a diagram may be, in rows, when its fence sets no width: a tall diagram (a
+--- vertical flowchart) at the full text width would fill several screens, so it is
+--- drawn narrower instead. An explicit width or `fit` is what the author asked for and
+--- has no cap.
+---@param wins? number[]
+---@param width? table width setting from parse_width
+---@return number?
+local function row_cap(wins, width)
+    if width then
+        return nil
+    end
+    local tallest
+    for _, win in ipairs(wins or {}) do
+        if vim.api.nvim_win_is_valid(win) then
+            local height = vim.api.nvim_win_get_height(win)
+            tallest = math.min(tallest or height, height)
+        end
+    end
+    return tallest and math.max(8, math.floor(tallest * M.limits.height)) or nil
+end
+
 --- Text of a mermaid block of the buffer, from its match range, without the fences.
 ---@return string? source, string? fence
 local function block_source(buf, m)
@@ -168,17 +203,26 @@ function M.job(buf, m)
     if not source or vim.trim(source) == "" then
         return
     end
-    local room = util.room(buf, vim.fn.win_findbuf(buf)) or 100
+    local wins = vim.fn.win_findbuf(buf)
+    local room = util.room(buf, wins) or 100
     local cell_w = util.cell_size()
-    local cols = wanted_cols(parse_width(fence), room)
+    local width = parse_width(fence)
+    local cols = wanted_cols(width, room)
     local target_px = cols and cols * cell_w
     local scale = MIN_SCALE
     if target_px then
         scale = math.min(MAX_SCALE, math.max(MIN_SCALE, math.ceil(target_px / PAGE_PX)))
     end
     local the_look = look()
-    -- the stem names everything that changes the pixels: diagram, colours, scale
-    local stem = vim.fn.sha256(table.concat({ VERSION, the_look, scale, source }, "\n")):sub(1, 20)
+    -- a diagram with a height cap is also sized by the narrowest width it may be shrunk to
+    local least = row_cap(wins, width) and M.limits.min_cols or ""
+    -- the stem names everything that changes the pixels: diagram, colours, scale, and
+    -- the pixel cap of the terminal when it shrinks the picture (a herdr pane takes
+    -- fewer pixels than a plain kitty); a picture that already fits is shared
+    local function stem_of(cap)
+        return vim.fn.sha256(table.concat({ VERSION, the_look, scale, least, cap, source }, "\n")):sub(1, 20)
+    end
+    local stem = util.fitting_stem(cache_dir(), "mm", stem_of(""), stem_of(util.pixel_cap() or ""))
     return {
         stem = stem,
         source = source,
@@ -189,6 +233,9 @@ function M.job(buf, m)
         line = m.range[1],
         last = m.range[3],
         probe = fence,
+        width = width,
+        room = room,
+        max_rows = row_cap(wins, width),
     }
 end
 
@@ -321,7 +368,7 @@ local function run(job, done)
     end
 
     --- One mmdc run at `scale`; calls back with (w, h), or (nil, nil, reason).
-    local function render(scale, cb)
+    local function mmdc(scale, cb)
         local cmd = lm.lowprio()
         vim.list_extend(cmd, {
             "mmdc",
@@ -353,36 +400,146 @@ local function run(job, done)
         end
     end
 
-    local function store(w, h, scale)
-        local dest = ("%s/mm-%s.%dx%ds%d.png"):format(dir, job.stem, w, h, scale)
-        if (vim.uv or vim.loop).fs_rename(work .. "/d.png", dest) then
-            finish({ path = dest, w = w, h = h, scale = scale })
-        else
-            finish(nil, "cannot store the picture")
+    --- One picture at `scale`, through the shared worker when it can draw it and
+    --- through mmdc otherwise; calls back with (w, h), or (nil, nil, reason).
+    local function render(scale, cb)
+        local worker = require("util.render_worker")
+        worker.request({
+            kind = "mermaid",
+            source = job.source,
+            config = vim.json.decode(theme_config()),
+            scale = scale,
+            out = work .. "/d.png",
+            timeout = TIMEOUT_MS,
+        }, function(ok, err, delivered)
+            vim.schedule(function()
+                local w, h
+                if ok then
+                    w, h = png_size(work .. "/d.png") -- `ok and png_size(...)` keeps only w
+                end
+                if w then
+                    return cb(w, h)
+                end
+                if delivered then -- the worker drew nothing: the diagram or the page is at fault
+                    return cb(nil, nil, reason_of(err or ""))
+                end
+                mmdc(scale, cb)
+            end)
+        end)
+    end
+
+    --- Store the picture `png` (w x h pixels, drawn at browser scale `scale`) under the
+    --- job's stem, refusing one with no visible pixel (it would hide the fence and leave
+    --- a blank gap: the diagram stays source text instead). `natural` is the diagram's
+    --- width at browser scale 1, kept apart from the pixels because a picture that was
+    --- resampled down no longer carries it (the `fit` width needs the diagram, not the
+    --- shrunk file).
+    local function store_as(png, w, h, scale, natural)
+        local dest = ("%s/mm-%s.%dx%ds%dn%d.png"):format(dir, job.stem, w, h, scale, natural)
+        local uv = vim.uv or vim.loop
+        local function install()
+            -- A rename only works within one filesystem, and the work directory is in
+            -- the system temp dir (tmpfs on Linux) while the cache usually is not. So
+            -- copy into the cache first, then rename beside the target.
+            local stage = dest .. "." .. uv.os_getpid() .. ".part"
+            if uv.fs_copyfile(png, stage) and uv.fs_rename(stage, dest) then
+                finish({ path = dest, w = w, h = h, scale = scale, natural = natural })
+            else
+                pcall(uv.fs_unlink, stage)
+                finish(nil, "cannot store the picture")
+            end
+        end
+        local magick = lm.magick()
+        if not magick then
+            return install()
+        end
+        local cmd = lm.lowprio()
+        vim.list_extend(cmd, { magick, png, "-format", "%[fx:maxima.a]\n", "info:" })
+        local ok = pcall(vim.system, cmd, { text = true, timeout = TIMEOUT_MS }, function(out)
+            vim.schedule(function()
+                if (tonumber((out.stdout or ""):match("%S+")) or 0) == 0 then
+                    return finish(nil, "the diagram came out blank")
+                end
+                install()
+            end)
+        end)
+        if not ok then
+            finish(nil, "cannot check the picture")
         end
     end
 
-    render(job.scale, function(w, h, reason)
+    local function store(w, h, scale)
+        -- The diagram's width at scale 1, taken before any resampling: `fit` sizes the
+        -- picture by the diagram, and a shrunk file would look narrower than it is.
+        local natural = math.max(1, math.floor(w / scale + 0.5))
+        -- A picture the terminal cannot carry is dropped (util.image_util.pixel_cap; a
+        -- herdr pane takes 4 M pixels), which leaves a blank gap instead of the diagram.
+        -- Shrink it instead of drawing the page again at the next smaller browser scale:
+        -- resampling keeps the detail, a smaller scale loses up to half the width. The
+        -- first picture is bounded by MAX_PIXELS too, not only the enlargement.
+        local cap = math.min(util.pixel_cap() or MAX_PIXELS, MAX_PIXELS)
+        if cap and w * h > cap then
+            local magick = lm.magick()
+            if not magick then
+                return finish(nil, "the picture is too large to show here")
+            end
+            local k = math.sqrt(cap / (w * h))
+            local nw, nh = math.max(1, math.floor(w * k)), math.max(1, math.floor(h * k))
+            local cmd = lm.lowprio()
+            vim.list_extend(cmd, { magick, work .. "/d.png", "-resize", ("%dx%d!"):format(nw, nh), work .. "/s.png" })
+            local ok = pcall(vim.system, cmd, { text = true, timeout = TIMEOUT_MS }, function(out)
+                vim.schedule(function()
+                    if out.code ~= 0 then
+                        return finish(nil, "cannot shrink the picture")
+                    end
+                    store_as(work .. "/s.png", nw, nh, scale, natural)
+                end)
+            end)
+            if not ok then
+                finish(nil, "cannot shrink the picture")
+            end
+            return
+        end
+        store_as(work .. "/d.png", w, h, scale, natural)
+    end
+
+    -- Start at the smallest scale when the diagram has a height cap: that shows how the
+    -- diagram is proportioned, and so how wide it is really drawn (a tall one is made
+    -- narrower to fit the window). A tall flowchart used to be rendered for the full text
+    -- width, at 5x: 100 MB of pixels that were then shown 30 cells wide.
+    local first = job.max_rows and MIN_SCALE or job.scale
+    render(first, function(w, h, reason)
         if not w then
             return finish(nil, reason)
         end
-        -- A small diagram is narrower than the page: its pixels (natural width x
-        -- scale) fall short of the width it is shown with. One more run at the scale
-        -- that fills it keeps it sharp; large diagrams never need it.
-        local need = job.scale
-        if job.target_px then
-            need = math.min(MAX_SCALE, math.ceil(job.target_px / (w / job.scale)))
+        local target_px = job.target_px
+        if target_px and job.max_rows then
+            local cols = M.cells({ w = w, h = h, scale = first }, job.width, job.room, job.max_rows)
+            target_px = cols * util.cell_size()
         end
-        if job.target_px and job.target_px > w * 1.15 and need > job.scale then
+        local need = first
+        if target_px then
+            need = math.max(first, math.min(MAX_SCALE, math.ceil(target_px / (w / first))))
+        end
+        -- A decoded picture takes 4 bytes a pixel in the terminal, which keeps every picture
+        -- of the page in one quota: a tall flowchart enlarged to 5x used to be 100 MB.
+        if need > first then
+            local limit = math.floor(first * math.sqrt(MAX_PIXELS / (w * h)))
+            need = math.max(first, math.min(need, limit))
+        end
+        -- A diagram narrower than the width it is shown with has fewer pixels (natural
+        -- width x scale) than it needs. One more run at the scale that fills it keeps it
+        -- sharp; large diagrams never need it.
+        if target_px and target_px > w * 1.15 and need > first then
             return render(need, function(w2, h2)
                 if w2 then
                     store(w2, h2, need)
                 else
-                    store(w, h, job.scale) -- the first picture is still good
+                    store(w, h, first) -- the first picture is still good
                 end
             end)
         end
-        store(w, h, job.scale)
+        store(w, h, first)
     end)
 end
 
@@ -395,7 +552,7 @@ function M.want(jobs)
 end
 
 --- Number of cells wide and high a picture should occupy in a window.
----@param hit { w: number, h: number, scale: number }
+---@param hit { w: number, h: number, scale: number, natural?: number }
 ---@param width? table width setting from parse_width
 ---@param room number cells available in the window (text area)
 ---@param max_rows? number tallest the picture may be; a taller one is made narrower
@@ -404,7 +561,8 @@ function M.cells(hit, width, room, max_rows)
     local cell_w, cell_h = util.cell_size()
     local cols = wanted_cols(width, room)
     if not cols then -- fit: the diagram at 1x, never wider than the area
-        cols = math.min(math.max(1, math.ceil(hit.w / hit.scale / cell_w)), room)
+        local natural = hit.natural or hit.w / hit.scale
+        cols = math.min(math.max(1, math.ceil(natural / cell_w)), room)
     end
     cols = math.max(1, math.floor(cols))
     local function rows_of(n)
@@ -412,9 +570,16 @@ function M.cells(hit, width, room, max_rows)
     end
     local rows = rows_of(cols)
     if max_rows and rows > max_rows then
-        -- a tall diagram (a vertical flowchart) at full width would fill several screens
-        cols = math.max(1, math.floor(cols * max_rows / rows))
-        rows = math.min(max_rows, rows_of(cols))
+        -- a tall diagram (a vertical flowchart) at full width would fill several screens, so it is
+        -- made narrower; but not narrower than `limits.min_cols`, where its text stops being
+        -- readable: it then runs past the cap and the rest is scrolled to
+        local capped = math.max(1, math.floor(cols * max_rows / rows))
+        local least = math.min(cols, M.limits.min_cols)
+        if capped >= least then
+            cols, rows = capped, math.min(max_rows, rows_of(capped))
+        else
+            cols, rows = least, rows_of(least)
+        end
     end
     return cols, rows
 end
@@ -457,7 +622,12 @@ function M.attach()
         return
     end
     doc._sea_mermaid = true
-    queue = require("util.render_queue").new({ run = run, wanted = wanted })
+    queue = require("util.render_queue").new({
+        run = run,
+        wanted = wanted,
+        cache = { dir = cache_dir, prefix = "mm", lookup = M.lookup },
+    })
+    hold.setup()
     vim.defer_fn(function()
         pcall(util.trim, cache_dir(), "mm-", 100)
     end, 5000)
@@ -490,9 +660,20 @@ function M.attach()
         return find(buf, function(matches)
             local ret, jobs = {}, {}
             local off = count_blocks(buf) > MAX_BLOCKS
+            local ranges = {}
+            for _, m in ipairs(matches or {}) do
+                if m.type == "chart" then
+                    ranges[#ranges + 1] = { first = m.range[1], last = m.range[3] }
+                end
+            end
+            hold.note(buf, ranges, opts, "chart")
             for _, m in ipairs(matches or {}) do
                 if m.type ~= "chart" then
                     ret[#ret + 1] = m
+                elseif hold.hidden(buf, m.range[1], m.range[3]) then
+                    -- the cursor is inside this diagram in insert/visual mode, or was
+                    -- when that mode ended: keep the source, not the picture
+                    pcall(vim.api.nvim_buf_clear_namespace, buf, ns_err, m.range[1] - 1, m.range[1])
                 else
                     local job = not off and M.job(buf, m)
                     local hit = job and M.lookup(job.stem)
@@ -530,8 +711,14 @@ function M.attach()
         if type(path) ~= "string" or not path:find("/mermaid/mm-", 1, true) then
             return ret
         end
-        local w, h, s = path:match("%.(%d+)x(%d+)s(%d+)%.png$")
-        if not (w and ret and ret.loc) then
+        local w, h, s, n = path:match("%.(%d+)x(%d+)s(%d+)n(%d+)%.png$")
+        if not w then -- a picture stored before the natural width was kept
+            w, h, s = path:match("%.(%d+)x(%d+)s(%d+)%.png$")
+        end
+        -- `range` exists only for a picture anchored to a doc match. The hover
+        -- float (snacks.image.doc) makes a placement without one, and it sizes
+        -- itself from this state; there is no fence and no text area to fit.
+        if not (w and ret and ret.loc and self.opts.range) then
             return ret
         end
         local pos = self.opts.pos or { self.opts.range[1], 0 }
@@ -544,16 +731,13 @@ function M.attach()
         -- Only the default (whole page) width is limited in height: a tall diagram, such as a
         -- vertical flowchart, would otherwise fill several screens. An explicit width or `fit`
         -- is what the author asked for and is kept.
-        local max_rows
-        if not width then
-            local tallest
-            for _, win in ipairs(ret.wins or {}) do
-                local height = vim.api.nvim_win_get_height(win)
-                tallest = math.min(tallest or height, height)
-            end
-            max_rows = tallest and math.max(8, math.floor(tallest * 0.7)) or nil
-        end
-        local cols, rows = M.cells({ w = tonumber(w), h = tonumber(h), scale = tonumber(s) }, width, room, max_rows)
+        local max_rows = row_cap(ret.wins, width)
+        local cols, rows = M.cells(
+            { w = tonumber(w), h = tonumber(h), scale = tonumber(s), natural = tonumber(n) },
+            width,
+            room,
+            max_rows
+        )
         if rows > 200 then -- a placeholder grid is at most ~290 rows tall
             cols, rows = math.max(1, math.floor(cols * 200 / rows)), 200
         end

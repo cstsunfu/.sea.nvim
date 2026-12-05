@@ -29,6 +29,27 @@ plugin.core = {
     init = function() -- Specifies code to run before this plugin is loaded.
     end,
     config = function() -- Specifies code to run after this plugin is loaded
+        -- snacks detects the terminal by sending an XTVERSION query and reading
+        -- the reply. A multiplexer can relay Kitty graphics but not that reply
+        -- (herdr panes: KITTY_PID/KITTY_LISTEN_ON are inherited, the reply is
+        -- lost, detection times out). Without a detected terminal every picture
+        -- falls back to the hover float instead of being drawn in the buffer.
+        -- Only the known relay is trusted this way: elsewhere the marker could be
+        -- inherited from an outer terminal whose graphics never reach the pane,
+        -- and snacks' own detection (or an explicit SNACKS_<TERM>) is right. The
+        -- markers still say which outer terminal it is — herdr started in a
+        -- terminal without graphics does not pass them on.
+        local relay = vim.env.HERDR_ENV ~= nil or vim.env.TERM_PROGRAM == "herdr"
+        local env_markers = {
+            KITTY = vim.env.KITTY_PID ~= nil or vim.env.KITTY_LISTEN_ON ~= nil,
+            GHOSTTY = vim.env.GHOSTTY_RESOURCES_DIR ~= nil,
+            WEZTERM = vim.env.WEZTERM_PANE ~= nil,
+        }
+        for name, present in pairs(env_markers) do
+            if relay and present and vim.env["SNACKS_" .. name] == nil then
+                vim.env["SNACKS_" .. name] = "1"
+            end
+        end
         -- Formulas are typeset by util.latex_math (latex + dvipng + ImageMagick,
         -- all found through PATH, nothing hard-coded). Without that toolchain
         -- math rendering is switched off and formulas stay source text, while
@@ -56,21 +77,19 @@ plugin.core = {
                 },
             },
         })
-        if has_lm then
-            lm.attach()
-        end
+        -- Without TeX formulas stay source text, but attach() still runs: it captures
+        -- the snacks inline managers the diagram and block renderers re-place their
+        -- pictures through.
+        lm.attach()
         -- Diagrams are rendered by util.mermaid (one mmdc at a time, background
         -- priority, cached by content, full text-area width by default). It needs the
-        -- inline managers that lm.attach() tracks, so without the TeX toolchain
-        -- snacks keeps its own mermaid conversion.
-        if has_lm and vim.fn.executable("mmdc") == 1 then
+        -- inline managers that lm.attach() tracks, not the TeX toolchain.
+        if vim.fn.executable("mmdc") == 1 then
             require("util.mermaid").attach()
         end
         -- HTML blocks (<div>, <svg>, <table>) are shot by a headless Chrome (util.html_block)
         -- when one is found; otherwise snacks keeps converting <svg> elements itself.
-        if has_lm then
-            require("util.html_block").attach()
-        end
+        require("util.html_block").attach()
 
         -- A picture is either drawn whole or its source shows: fix the two places
         -- where snacks can leave a conceal over pixels that are gone (see the
