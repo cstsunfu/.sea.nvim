@@ -35,6 +35,11 @@ plugin.core = {
         -- ordinary images and mermaid keep working.
         local lm = require("util.latex_math")
         local has_lm = lm.available()
+        -- An nvim server without a terminal of its own (the herdr-nvim sidebar
+        -- daemon, shown through `nvim --remote-ui`) would write its pictures to
+        -- /dev/null: send them to the UI client's terminal instead. Before setup,
+        -- which already writes the terminal query.
+        require("util.image_util").route_to_ui_tty()
         require("snacks").setup({
             picker = { enabled = false },
             image = {
@@ -66,6 +71,11 @@ plugin.core = {
         if has_lm then
             require("util.html_block").attach()
         end
+
+        -- A picture is either drawn whole or its source shows: fix the two places
+        -- where snacks can leave a conceal over pixels that are gone (see the
+        -- function). Before any buffer is attached.
+        require("util.image_util").fix_lifecycle()
 
         -- A picture shown for the first time is placed once more after a moment; terminals
         -- that relay graphics (multiplexers) can otherwise leave blank space until a repaint.

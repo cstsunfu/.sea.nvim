@@ -232,9 +232,13 @@ function M.lookup(stem)
     if queue.failed[stem] or queue.pending[stem] then
         return
     end
-    local found = vim.fn.glob(cache_dir() .. "/hb-" .. stem .. ".*.png", false, true)[1]
+    local found = util.cached(cache_dir(), "hb", stem)
     local cols, rows = (found or ""):match("%.hc(%d+)r(%d+)%.png$")
     if cols then
+        if util.too_big(found) then
+            queue.failed[stem] = "the block is too large to show here"
+            return
+        end
         hit = { path = found, cols = tonumber(cols), rows = tonumber(rows) }
         queue.ready[stem] = hit
         util.touch(found)

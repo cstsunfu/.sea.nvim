@@ -204,10 +204,22 @@ function M.lookup(stem)
     if queue.failed[stem] or queue.pending[stem] then
         return
     end
-    local found = vim.fn.glob(cache_dir() .. "/mm-" .. stem .. ".*.png", false, true)[1]
-    local w, h, s = (found or ""):match("%.(%d+)x(%d+)s(%d+)%.png$")
+    local found = util.cached(cache_dir(), "mm", stem)
+    local w, h, s, n = (found or ""):match("%.(%d+)x(%d+)s(%d+)n(%d+)%.png$")
+    if not w then -- a picture stored before the natural width was kept
+        w, h, s = (found or ""):match("%.(%d+)x(%d+)s(%d+)%.png$")
+    end
     if w then
-        hit = { path = found, w = tonumber(w), h = tonumber(h), scale = tonumber(s) }
+        if util.too_big(found) then
+            return -- made for a terminal without the cap: fitting_stem asks for the capped one
+        end
+        hit = {
+            path = found,
+            w = tonumber(w),
+            h = tonumber(h),
+            scale = tonumber(s),
+            natural = tonumber(n),
+        }
         queue.ready[stem] = hit
         util.touch(found)
         return hit

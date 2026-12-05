@@ -20,6 +20,9 @@ vim.g.feature_groups = {
     git = true,
 }
 
+-- Before any plugin registers treesitter predicates (see the module).
+require("util.ts_compat").setup()
+
 require("core.default")
 
 require("core.user").setup()

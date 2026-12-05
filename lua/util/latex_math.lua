@@ -471,12 +471,21 @@ function M.job(buf, m)
     local fg = foreground()
     local font = runs and cjk_font() or ""
     local stem = vim.fn
-        .sha256(
-            table.concat(
-                { VERSION, mode, fg, cw, ch, M.look.weight, tex, runs and table.concat(runs, "\1") or "", font },
-                "\n"
-            )
-        )
+        .sha256(table.concat({
+            VERSION,
+            mode,
+            fg,
+            cw,
+            ch,
+            M.look.weight,
+            tex,
+            runs and table.concat(runs, "\1") or "",
+            font,
+            -- Was the pixel cap of the terminal. The cap never changes the pixels, it
+            -- only refuses a picture (layout, lookup), so every terminal shares one
+            -- picture; the empty field keeps the stems of the existing cache.
+            "",
+        }, "\n"))
         :sub(1, 20)
     return {
         tex = tex,
@@ -507,9 +516,15 @@ function M.lookup(stem)
     if state.failed[stem] or state.pending[stem] then
         return
     end
-    local found = vim.fn.glob(cache_dir() .. "/lm-" .. stem .. ".*.png", false, true)[1]
+    local util = require("util.image_util")
+    local found = util.cached(cache_dir(), "lm", stem)
     local mode, cols, rows = (found or ""):match("%.([id])c(%d+)r(%d+)%.png$")
     if mode then
+        if util.too_big(found) then
+            -- made for a terminal without the cap
+            state.failed[stem] = "the formula is too large to show here"
+            return
+        end
         hit = { path = found, mode = mode, cols = tonumber(cols), rows = tonumber(rows) }
         state.ready[stem] = hit
         seed_info(hit)
@@ -618,6 +633,15 @@ local function run(cmd, opts, callback)
     end
 end
 
+--- Under a relay the terminal never receives a picture bigger than
+--- util.image_util.pixel_cap() (herdr drops it silently), and a formula that
+--- large cannot be shrunk without turning its glyphs into mush, so it stays
+--- source text instead.
+local function over_cap(cols, rows, cw, ch)
+    local cap = require("util.image_util").pixel_cap()
+    return cap ~= nil and cols * cw * rows * ch > cap
+end
+
 --- Pixel geometry of one picture, ported from claude-latex-math's render.sh:
 --- the magick arguments that pad it to whole cells, with its columns and rows,
 --- or nil and a reason when it is too large for the terminal to address.
@@ -629,6 +653,9 @@ local function layout(job, w, h, depth, height)
     if job.mode == "display" then
         local cols = math.ceil(w / cw)
         local rows = math.ceil((h + 0.2 * ch) / ch)
+        if over_cap(cols, rows, cw, ch) then
+            return nil, ("the formula is too large to show here: %dx%d pixels"):format(cols * cw, rows * ch)
+        end
         local extent = ("%dx%d"):format(cols * cw, rows * ch)
         return { "-background", "none", "-gravity", "west", "-extent", extent }, cols, rows
     end
@@ -648,6 +675,9 @@ local function layout(job, w, h, depth, height)
     end
     local x = math.floor((cols * cw - ws) / 2)
     local y = math.floor(b - hs + 0.5)
+    if over_cap(cols, 1, cw, ch) then
+        return nil, ("the formula is too large to show here: %dx%d pixels"):format(cols * cw, ch)
+    end
     return {
         "-resize",
         ("%.2f%%"):format(s * 100),
@@ -754,7 +784,7 @@ end
 --- urgent formulas go first and alone, nearest to the window first: a batch only
 --- shows its pictures when all of it is done, so what the user looks at must not
 --- wait for the formulas below it.
-local function take()
+local function pick()
     local views = { fg = foreground(), weight = M.look.weight }
     for _, mode in ipairs({ "inline", "display" }) do
         local live, top = {}, 1
@@ -796,6 +826,57 @@ local function take()
     end
 end
 
+--- The next batch, without the formulas another nvim has typeset meanwhile (they
+--- are taken from the cache) or is typesetting now (asked for again once it is
+--- done). Each formula of the batch is claimed for this nvim until run_batch ends.
+local function take()
+    local util = require("util.image_util")
+    while true do
+        local mode, batch = pick()
+        if not mode then
+            return
+        end
+        local mine, found, busy = {}, false, false
+        for _, job in ipairs(batch) do
+            state.pending[job.stem] = nil
+            if M.lookup(job.stem) or state.failed[job.stem] then
+                found = true
+            elseif util.claim(cache_dir(), "lm", job.stem) then
+                state.pending[job.stem] = job
+                mine[#mine + 1] = job
+            else
+                busy = true
+            end
+        end
+        if #mine > 0 then
+            -- the cache index can be a second old: one fresh listing per batch, so a
+            -- formula another nvim just finished is not typeset twice
+            util.cached(cache_dir(), "lm", mine[1].stem, true)
+            local left = {}
+            for _, job in ipairs(mine) do
+                state.pending[job.stem] = nil
+                if M.lookup(job.stem) then
+                    util.release(cache_dir(), "lm", job.stem)
+                    found = true
+                else
+                    state.pending[job.stem] = job
+                    left[#left + 1] = job
+                end
+            end
+            mine = left
+        end
+        if found then
+            vim.schedule(notify)
+        end
+        if busy then
+            vim.defer_fn(notify, 2000) -- the rescan asks for them again
+        end
+        if #mine > 0 then
+            return mode, mine
+        end
+    end
+end
+
 --- snacks asks ImageMagick for the size and density of every PNG it shows: one
 --- process per picture. The answer is cached in a ".info" file next to its
 --- converted copy, so writing that file here means the process never starts.
@@ -827,6 +908,9 @@ local function run_batch(mode, batch)
 
     local function finish()
         vim.fn.delete(work, "rf")
+        for _, job in ipairs(batch) do
+            require("util.image_util").release(cache, "lm", job.stem)
+        end
         state.running = false
         notify()
         schedule_flush(GAP_MS)
