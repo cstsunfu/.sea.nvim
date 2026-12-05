@@ -95,6 +95,10 @@ plugin.core = {
         -- Excalidraw export code through the same shared worker.
         require("util.excalidraw").attach()
 
+        -- j/k cross a block picture (table, diagram, card) as one step instead of
+        -- one press per hidden source line.
+        require("util.block_nav").attach()
+
         -- A picture is either drawn whole or its source shows: fix the two places
         -- where snacks can leave a conceal over pixels that are gone (see the
         -- function). Before any buffer is attached.
