@@ -90,6 +90,10 @@ plugin.core = {
         -- HTML blocks (<div>, <svg>, <table>) are shot by a headless Chrome (util.html_block)
         -- when one is found; otherwise snacks keeps converting <svg> elements itself.
         require("util.html_block").attach()
+        -- Excalidraw scenes (```excalidraw, and the ```json fence the Obsidian
+        -- Excalidraw plugin writes in an .excalidraw.md) are drawn by the vendored
+        -- Excalidraw export code through the same shared worker.
+        require("util.excalidraw").attach()
 
         -- A picture is either drawn whole or its source shows: fix the two places
         -- where snacks can leave a conceal over pixels that are gone (see the
