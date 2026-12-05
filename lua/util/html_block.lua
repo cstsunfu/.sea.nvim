@@ -26,9 +26,11 @@ local M = {}
 M.limits = {
     max_width = 900, -- CSS px: the widest a block is laid out
     max_blocks = 40, -- a buffer with more blocks is left as source
+    max_table_width = 1100, -- CSS px: the widest a table picture is laid out
 }
 
 local VERSION = "2" -- bump to invalidate every cached picture
+local TABLE_VERSION = "1" -- bump to invalidate the cached table pictures only
 local SCALE = 2 -- device pixels per CSS pixel
 local TIMEOUT_MS = 30000
 local MAX_LINES = 400 -- longest block looked for
@@ -39,6 +41,7 @@ local FONT =
 
 local util = require("util.image_util")
 local lm = require("util.latex_math")
+local md_table = require("util.md_table")
 
 local queue -- created by attach(): util.render_queue
 -- Required at module level, not inside attach(): the doc.find wrapper below
@@ -361,7 +364,7 @@ local function wanted(job)
         return false -- queued before the colours changed: the next scan asks again
     end
     local lines = vim.api.nvim_buf_get_lines(job.buf, job.line - 1, job.last, false)
-    if lines[1] ~= job.probe or table.concat(lines, "\n") ~= job.text then
+    if lines[1] ~= job.probe or table.concat(lines, "\n") ~= (job.raw or job.text) then
         return false
     end
     -- never typeset what is being typed
@@ -407,9 +410,9 @@ local function page(job)
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:\">",
         "<style>html,body{margin:0;background:transparent}",
         ("body{font:16px/1.5 %s;color:#%s;-webkit-font-smoothing:antialiased}"):format(FONT, job.ink),
-        ("#sea{width:%dpx;display:flow-root}svg{fill:currentColor}</style>"):format(job.width),
+        ("#sea{width:%dpx;display:flow-root}svg{fill:currentColor}%s</style>"):format(job.width, job.css or ""),
         '<div id="sea">',
-        job.text,
+        job.build and job.build() or job.text,
         "</div>",
     }, "\n")
 end
@@ -513,6 +516,16 @@ local function run(job, done)
         local binary = chrome()
         if not binary then
             browserless = true
+            md_table.active = false -- no picture can come: render-markdown draws the tables again
+            vim.schedule(function()
+                for buf in pairs(lm.managers or {}) do
+                    if vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].filetype == "markdown" then
+                        pcall(function()
+                            require("render-markdown.api").render({ buf = buf })
+                        end)
+                    end
+                end
+            end)
             return finish(nil, "no browser")
         end
         local fd = io.open(work .. "/p.html", "w")
@@ -593,6 +606,264 @@ local function run(job, done)
     through_worker()
 end
 
+-- Pipe tables that do not fit the window (util.md_table decides which) are drawn
+-- as a picture of an HTML table: the browser wraps the text inside the cells, so
+-- the columns stay aligned at any width. The cell text is converted to HTML here
+-- with every character escaped first, so nothing in a table can inject markup.
+-- A `$..$` formula in a cell is the picture util.latex_math typeset for it,
+-- embedded as a data URI and sized in terminal cells, so it reads like the one
+-- in the text. A table waits as source until its formulas are typeset.
+
+local function esc(s)
+    return (s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+end
+
+--- Inline Markdown of a cell as HTML: code, escapes, links, **bold**, *italic*,
+--- ~~strike~~ and <br>. Everything else is plain text.
+---@param text string
+---@param subs? string[] HTML for the placeholders `\4n\5` of formulas
+local function inline(text, subs)
+    local keep = {}
+    local function hold(html)
+        keep[#keep + 1] = html
+        return "\2" .. #keep .. "\3"
+    end
+    text = text:gsub("[\2\3\4\5]", function(c)
+        return (subs and (c == "\4" or c == "\5")) and c or ""
+    end)
+    text = text:gsub("<[bB][rR]%s*/?>", function()
+        return hold("<br>")
+    end)
+    text = text:gsub("(`+)(.-)%1", function(_, code)
+        if code == "" then
+            return nil
+        end
+        -- GFM: inside a table `\|` is a pipe, in a code span too
+        return hold("<code>" .. esc(vim.trim((code:gsub("\\|", "|")))) .. "</code>")
+    end)
+    text = text:gsub("\\(%p)", function(c)
+        return hold(esc(c))
+    end)
+    text = text:gsub("!%[([^%]]*)%]%b()", "%1")
+    text = text:gsub("%[([^%]]+)%]%b()", "%1")
+    text = esc(text)
+    text = text:gsub("%*%*(%S.-)%*%*", "<strong>%1</strong>")
+    text = text:gsub("%*([^%s%*][^%*]-)%*", function(c)
+        if c:find("%s$") then
+            return nil
+        end
+        return "<em>" .. c .. "</em>"
+    end)
+    text = text:gsub("~~(.-)~~", "<del>%1</del>")
+    text = text:gsub("\2(%d+)\3", function(n)
+        return keep[tonumber(n)]
+    end)
+    return (text:gsub("\4(%d+)\5", function(n)
+        return subs and subs[tonumber(n)] or ""
+    end))
+end
+
+--- Split a cell into plain and `$..$` / `$$..$$` parts. A part that looks like
+--- math but is not (`$5 and $10`) is told apart later, by util.latex_math.
+---@param text string
+---@return table[] parts { text, math?, from?, to? } (from/to: 1-based byte span of a formula)
+local function split_math(text)
+    local parts, i, plain, n = {}, 1, 1, #text
+    while i <= n do
+        local b = text:byte(i)
+        if b == 92 then
+            i = i + 2
+        elseif b == 36 then
+            local double = text:sub(i, i + 1) == "$$"
+            local j, close = i + (double and 2 or 1), nil
+            while j <= n do
+                local c = text:byte(j)
+                if c == 92 then
+                    j = j + 2
+                elseif c == 36 and (not double or text:sub(j, j + 1) == "$$") then
+                    close = j + (double and 1 or 0)
+                    break
+                else
+                    j = j + 1
+                end
+            end
+            if close then
+                if i > plain then
+                    parts[#parts + 1] = { text = text:sub(plain, i - 1) }
+                end
+                parts[#parts + 1] = { text = text:sub(i, close), math = true, from = i, to = close }
+                i, plain = close + 1, close + 1
+            else
+                i = i + 1
+            end
+        else
+            i = i + 1
+        end
+    end
+    if plain <= n then
+        parts[#parts + 1] = { text = text:sub(plain) }
+    end
+    return parts
+end
+
+local function slurp(path)
+    local fh = io.open(path, "rb")
+    if not fh then
+        return
+    end
+    local data = fh:read("*a")
+    fh:close()
+    return data
+end
+
+--- The picture a pipe table needs, or nil. With nil, a second result lists the
+--- formula jobs of its cells that are not typeset yet (the table waits for them).
+---@param buf number
+---@param t sea.md.Table
+---@return sea.html.Job?, table[]?
+function M.table_job(buf, t)
+    local cell_w, cell_h = util.cell_size()
+    local room = util.room(buf, vim.fn.win_findbuf(buf)) or 100
+    local cols = math.max(20, math.min(room, math.floor(M.limits.max_table_width * SCALE / cell_w)))
+    local width = math.max(8, math.floor(cols * cell_w / SCALE / 8) * 8)
+    local lines = vim.api.nvim_buf_get_lines(buf, t.first - 1, t.last, false)
+    local raw = table.concat(lines, "\n")
+    local ink = lm.ink()
+    local typeset = lm.available()
+
+    local grid, missing, stems = {}, {}, {}
+    for r, row in ipairs(t.rows) do
+        local line = r == 1 and t.first or t.first + r -- the rule sits between the header and the body
+        grid[r] = {}
+        for c, cell in ipairs(row) do
+            local parts = split_math(cell.text)
+            if typeset then
+                for _, p in ipairs(parts) do
+                    if p.math then
+                        local fj = lm.job(buf, { range = { line, cell.start + p.from - 1, line, cell.start + p.to } })
+                        if fj and fj.mode == "inline" then
+                            local hit = lm.lookup(fj.stem)
+                            if hit and hit.mode == "i" then
+                                p.hit = hit
+                                stems[#stems + 1] = fj.stem
+                            elseif not lm.failed(fj.stem) then
+                                missing[#missing + 1] = fj
+                            end
+                        end
+                    end
+                end
+            end
+            grid[r][c] = parts
+        end
+    end
+    if #missing > 0 then
+        return nil, missing
+    end
+
+    -- Text as large as the terminal's own, a formula one terminal row tall with the
+    -- baseline where util.latex_math puts it (31/40 of the row).
+    local font = math.max(12, math.floor(cell_h / SCALE * 0.8 + 0.5))
+    local key = table.concat({ "t" .. VERSION .. "." .. TABLE_VERSION, width, SCALE, ink, font, cell_w, cell_h, raw, table.concat(stems, ",") }, "\n")
+    local n = tonumber(ink, 16) or 0xdddddd
+    local function tint(alpha)
+        return ("rgba(%d,%d,%d,%s)"):format(math.floor(n / 65536) % 256, math.floor(n / 256) % 256, n % 256, alpha)
+    end
+    local css = ("#sea{font-size:%dpx;line-height:1.5}"
+        .. "table{border-collapse:collapse;max-width:100%%}"
+        .. "th,td{border:1px solid %s;padding:4px 10px;vertical-align:top;overflow-wrap:anywhere;text-align:left}"
+        .. "th{background:%s;font-weight:600}"
+        .. "code{font-family:Menlo,Monaco,monospace;font-size:.9em;background:%s;padding:0 3px;border-radius:3px}"
+        .. "img{max-width:none}"):format(font, tint(".35"), tint(".10"), tint(".12"))
+
+    local function build()
+        local out = { "<table>" }
+        for r, row in ipairs(grid) do
+            if r == 1 then
+                out[#out + 1] = "<thead>"
+            elseif r == 2 then
+                out[#out + 1] = "<tbody>"
+            end
+            out[#out + 1] = "<tr>"
+            local tag = r == 1 and "th" or "td"
+            for c, parts in ipairs(row) do
+                local align = t.aligns[c]
+                local style = (align == "left" or align == "right" or align == "center")
+                        and (' style="text-align:' .. align .. '"')
+                    or ""
+                -- one string per cell, a formula being a placeholder: emphasis such as
+                -- `**text $x$**` spans the formula's picture
+                local subs, text = {}, {}
+                for _, p in ipairs(parts) do
+                    local data = p.hit and slurp(p.hit.path)
+                    if data then
+                        subs[#subs + 1] = ('<img alt="" style="width:%.2fpx;height:%.2fpx;vertical-align:%.2fpx" src="data:image/png;base64,%s">'):format(
+                            p.hit.cols * cell_w / SCALE,
+                            cell_h / SCALE,
+                            -0.225 * cell_h / SCALE,
+                            vim.base64.encode(data)
+                        )
+                        text[#text + 1] = "\4" .. #subs .. "\5"
+                    elseif p.math then
+                        subs[#subs + 1] = esc(p.text)
+                        text[#text + 1] = "\4" .. #subs .. "\5"
+                    else
+                        text[#text + 1] = p.text
+                    end
+                end
+                local html = { inline(vim.trim(table.concat(text)), subs) }
+                out[#out + 1] = "<" .. tag .. style .. ">" .. table.concat(html) .. "</" .. tag .. ">"
+            end
+            out[#out + 1] = "</tr>"
+            if r == 1 then
+                out[#out + 1] = "</thead>"
+            end
+        end
+        if #grid > 1 then
+            out[#out + 1] = "</tbody>"
+        end
+        out[#out + 1] = "</table>"
+        return table.concat(out, "\n")
+    end
+
+    return {
+        stem = vim.fn.sha256(key .. "\n"):sub(1, 20), -- the cap is checked as for blocks
+        shot = vim.fn.sha256(key):sub(1, 20),
+        text = raw,
+        build = build,
+        css = css,
+        width = width,
+        ink = ink,
+        cell_w = cell_w,
+        cell_h = cell_h,
+        buf = buf,
+        line = t.first,
+        last = t.last,
+        probe = lines[1],
+    }
+end
+
+--- The picture tables of a buffer that are not inside an HTML block (a table in a
+--- `<div>` is HTML, not Markdown).
+---@param buf number
+---@param blocks sea.html.Block[]
+---@return sea.md.Table[]
+local function picture_tables(buf, blocks)
+    local out = {}
+    for _, t in ipairs(md_table.pictures(buf)) do
+        local inside = false
+        for _, b in ipairs(blocks) do
+            if t.first <= b.last and t.last >= b.first then
+                inside = true
+                break
+            end
+        end
+        if not inside then
+            out[#out + 1] = t
+        end
+    end
+    return out
+end
+
 local ns_err = vim.api.nvim_create_namespace("sea_html_block_error")
 
 --- Make snacks.image draw HTML blocks with this renderer. Call once, after
@@ -618,6 +889,7 @@ function M.attach()
         wanted = wanted,
         cache = { dir = cache_dir, prefix = "hb", lookup = M.lookup },
     })
+    md_table.active = true
     hold.setup()
     vim.defer_fn(function()
         pcall(util.trim, cache_dir(), "hb-", 100)
@@ -645,6 +917,45 @@ function M.attach()
         end
     end)
 
+    -- A table picture is laid out at the width of the window, and snacks only
+    -- rescans on scroll, cursor and mode events. After a resize, rescan the
+    -- buffers whose text width or set of picture tables changed (debounced: a
+    -- resize arrives as a burst, and nothing is parsed when neither changed).
+    local seen, resize = {}, nil
+    local function signature(buf)
+        local parts = { tostring(util.room(buf, vim.fn.win_findbuf(buf))) }
+        for _, t in ipairs(md_table.pictures(buf)) do
+            parts[#parts + 1] = t.first
+        end
+        return table.concat(parts, ",")
+    end
+    vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+        group = vim.api.nvim_create_augroup("sea.html_block.resize", { clear = true }),
+        callback = function()
+            resize = resize or (vim.uv or vim.loop).new_timer()
+            resize:stop()
+            resize:start(
+                150,
+                0,
+                vim.schedule_wrap(function()
+                    for buf, manager in pairs(lm.managers or {}) do
+                        if
+                            vim.api.nvim_buf_is_valid(buf)
+                            and vim.bo[buf].filetype == "markdown"
+                            and #vim.fn.win_findbuf(buf) > 0
+                        then
+                            local now = signature(buf)
+                            if seen[buf] ~= now then
+                                seen[buf] = now
+                                manager:update()
+                            end
+                        end
+                    end
+                end)
+            )
+        end,
+    })
+
     local find = doc.find
     doc.find = function(buf, cb, opts)
         return find(buf, function(matches)
@@ -652,16 +963,21 @@ function M.attach()
                 return cb(matches)
             end
             local blocks = M.blocks(buf)
+            local tables = browserless and {} or picture_tables(buf, blocks)
             local ranges = {}
             for _, b in ipairs(blocks) do
                 ranges[#ranges + 1] = { first = b.first, last = b.last }
             end
+            for _, t in ipairs(tables) do
+                ranges[#ranges + 1] = { first = t.first, last = t.last }
+            end
             hold.note(buf, ranges, opts, "html")
-            if #blocks == 0 then
+            if #blocks == 0 and #tables == 0 then
                 return cb(matches)
             end
             local ret, jobs = {}, {}
-            -- what snacks found inside a block (its <svg>) is replaced by the block
+            -- what snacks found inside a block (its <svg>) is replaced by the block,
+            -- and the formulas inside a picture table are part of its picture
             for _, m in ipairs(matches or {}) do
                 local inside = false
                 if m.lang == "html" then
@@ -670,6 +986,12 @@ function M.attach()
                             inside = true
                             break
                         end
+                    end
+                end
+                for _, t in ipairs(tables) do
+                    if m.range[1] >= t.first and m.range[3] <= t.last then
+                        inside = true
+                        break
                     end
                 end
                 if not inside then
@@ -713,6 +1035,40 @@ function M.attach()
                             })
                         else
                             jobs[#jobs + 1] = job
+                        end
+                    end
+                end
+            end
+            for _, t in ipairs(tables) do
+                if not hold.hidden(buf, t.first, t.last) and not (from and to and (t.last < from or t.first > to)) then
+                    local job, missing = M.table_job(buf, t)
+                    if missing then
+                        lm.want(missing) -- the table is drawn once its formulas are
+                    elseif job then
+                        local hit = M.lookup(job.stem)
+                        if hit then
+                            lm.seed_info(hit.path)
+                            local last = vim.api.nvim_buf_get_lines(buf, t.last - 1, t.last, false)[1] or ""
+                            ret[#ret + 1] = {
+                                id = "html:" .. t.first,
+                                lang = "html",
+                                type = "html",
+                                ext = "png",
+                                src = hit.path,
+                                range = { t.first, 0, t.last, #last },
+                                pos = { t.first, 0 },
+                            }
+                        else
+                            local reason = M.failed(job.stem)
+                            if reason then
+                                pcall(vim.api.nvim_buf_set_extmark, buf, ns_err, t.first - 1, 0, {
+                                    virt_text = { { "  table: " .. reason, "DiagnosticWarn" } },
+                                    virt_text_pos = "eol",
+                                    hl_mode = "combine",
+                                })
+                            else
+                                jobs[#jobs + 1] = job
+                            end
                         end
                     end
                 end

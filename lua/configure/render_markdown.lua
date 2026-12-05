@@ -31,6 +31,37 @@ plugin.core = {
                 error(err, 0)
             end
         end
+
+        -- Every pipe table is drawn as a picture by util.html_block (util.md_table
+        -- names them): a table drawn as text drifted out of alignment in herdr and
+        -- tmux, where the terminal and the multiplexer disagree about cell widths
+        -- and the formula pictures inside cells change them again. render-markdown
+        -- therefore skips those tables and the source shows until the picture
+        -- exists, and in insert/visual mode, like every other block picture. Until
+        -- util.html_block is attached (no Chrome, no ImageMagick, no graphics
+        -- terminal) md_table.pictures() is empty and tables are drawn as before.
+        -- The patch is a pcall on that module path, so an upstream rename degrades
+        -- to drawing every table instead of an error.
+        local ok, table_render = pcall(require, "render-markdown.render.markdown.table")
+        if ok and type(table_render) == "table" and table_render.setup then
+            local setup = table_render.setup
+            table_render.setup = function(self)
+                local node = self.node
+                local buf = self.context and self.context.buf
+                if node and buf and node.start_row then
+                    local picked, md = pcall(require, "util.md_table")
+                    if picked and md.picture_at(buf, node.start_row + 1) then
+                        return false
+                    end
+                end
+                -- A table being edited can be momentarily inconsistent with the
+                -- pictures placed for it (render-markdown asserts "invalid table
+                -- layout" then): leave that table as source for this pass instead
+                -- of raising from a scheduled callback.
+                local done, enabled = pcall(setup, self)
+                return done and enabled or false
+            end
+        end
     end,
 
     opts = {
