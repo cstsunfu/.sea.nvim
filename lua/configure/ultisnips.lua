@@ -7,7 +7,7 @@ plugin.core = {
         -- the plugin maps its keys. UltiSnips then maps it to "expand, else jump"
         -- and, while a snippet is active, leaves it alone. With the jump trigger
         -- set later (in `config`) or spelled `<c-l>`, the two compared different and
-        -- inside an active snippet (`mo`, `pmat`, ...) the key was remapped to
+        -- inside an active snippet (`mo`, `mat`, ...) the key was remapped to
         -- jump-only: a trigger typed inside it (`=>`) never expanded and the key
         -- left the snippet instead.
         vim.g.UltiSnipsExpandTrigger = "<C-l>"

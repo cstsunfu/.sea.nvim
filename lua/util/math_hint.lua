@@ -6,7 +6,7 @@
 -- trigger is hinted the next time a buffer of that filetype is opened.
 --
 -- While a trigger is being typed the hint shows the trigger, its description
--- and a preview of its body at the end of the line.  pmat( / bmat( get the
+-- and a preview of its body at the end of the line.  mat( / matb( / ... get the
 -- matrix hint instead: the shape, the mode (seed or fill) and, once the shape
 -- is malformed, the reason.  Inside a generated matrix the filling rule is
 -- repeated.  :MathHelp (mapped to ;sm) opens the reference in a split buffer.
@@ -14,19 +14,23 @@ local M = {}
 
 local uv = vim.uv or vim.loop
 local ns = vim.api.nvim_create_namespace("sea_math_hint")
-local drawn = {} -- bufnr -> { lnum, col, text }
+local drawn = {} -- bufnr -> { lnum, col, text, below }
 
 local filetypes = { tex = true, plaintex = true, markdown = true, vimwiki = true }
 
-local OPTIONS = { fill = true, diag = true, tri = true, seq = true, zero = true, row = true, col = true, delim = true }
+local OPTIONS = { fill = true, diag = true, tri = true, seq = true, zero = true, row = true, col = true }
 local FILL_OPTIONS = { fill = true, diag = true, tri = true, seq = true, row = true, col = true }
 
 -- ---------------------------------------------------------------------------
 -- Snippet catalog
 -- ---------------------------------------------------------------------------
 
--- Trigger dictionaries, one per filetype, built once per filetype.
+-- Trigger dictionaries, one per filetype. Each remembers the snippet files it was read
+-- from and their mtimes: a session that outlives a change of the snippet files (a new
+-- trigger such as `matp`) must not keep hinting the old list.
 local catalogs = {}
+local sources = {} -- ft -> { [path] = mtime_sec }
+local checked = {} -- ft -> uv.now() of the last mtime check
 
 --- Find the directory holding UltiSnips/*.snippets on the runtimepath.
 ---@return string?
@@ -97,7 +101,7 @@ local function parse_header(line)
 end
 
 --- The literal text a regex trigger starts with, up to its first metacharacter.
---- `pmat\(` gives `pmat(`; `,([aA...])` gives `,`; `([A-Za-z])\d` gives "".
+--- `mat\(` gives `mat(`; `,([aA...])` gives `,`; `([A-Za-z])\d` gives "".
 ---@param trigger string
 ---@return string
 local function literal_prefix(trigger)
@@ -134,6 +138,9 @@ local function load_file(dir, ft, seen, out)
     seen[ft] = true
 
     local path = dir .. "/" .. ft .. ".snippets"
+    local stat = uv.fs_stat(path)
+    out.files = out.files or {}
+    out.files[path] = stat and stat.mtime.sec or 0
     local ok, lines = pcall(vim.fn.readfile, path)
     if not ok or type(lines) ~= "table" then
         return
@@ -194,7 +201,24 @@ end
 ---@return table[]
 function M.catalog(ft)
     if catalogs[ft] then
-        return catalogs[ft]
+        -- at most one look at the files per second: this runs on every keystroke
+        local now = uv.now()
+        if now - (checked[ft] or 0) < 1000 then
+            return catalogs[ft]
+        end
+        checked[ft] = now
+        local fresh = true
+        for path, mtime in pairs(sources[ft] or {}) do
+            local stat = uv.fs_stat(path)
+            if (stat and stat.mtime.sec or 0) ~= mtime then
+                fresh = false
+                break
+            end
+        end
+        if fresh then
+            return catalogs[ft]
+        end
+        catalogs[ft] = nil
     end
 
     local out = {}
@@ -234,6 +258,8 @@ function M.catalog(ft)
     end)
 
     catalogs[ft] = unique
+    sources[ft] = out.files or {}
+    checked[ft] = uv.now()
     return unique
 end
 
@@ -298,7 +324,7 @@ end
 
 --- Snippets the current tail could expand to, best first.
 --- A regex trigger only matches while its literal prefix is the tail, so an
---- open `pmat(...)` spec is not found here: `hint_chunks` handles those two
+--- open `mat(...)` spec is not found here: `hint_chunks` handles those two
 --- triggers itself, before asking this function.
 --- `opts.math` overrides the math-zone check (tests).
 ---@param ft string
@@ -385,7 +411,7 @@ local function preview(line)
     return table.concat(out)
 end
 
---- Parse the pmat/bmat trigger the way sea_matrix.parse_spec() does, without
+--- Parse the mat(...) trigger the way sea_matrix.parse_spec() does, without
 --- validating every value: the hint only needs the shape and the options.
 ---@param text string
 ---@return table? spec, string? error
@@ -405,7 +431,7 @@ function M.parse(text)
     else
         local r, c, virtual = shape:match("^([1-9])([1-9]?)([A-Za-z]*)$")
         if not r then
-            -- `pmat(3x` while the column count is still being typed; the `x`
+            -- `mat(3x` while the column count is still being typed; the `x`
             -- may be the multibyte multiplication sign, so it needs its own
             -- pattern (Lua character classes work on bytes).
             local partial = shape:match("^(%d+)%s*[xX]%s*$") or shape:match("^(%d+)%s*×%s*$")
@@ -439,9 +465,13 @@ function M.parse(text)
                 return nil, "unknown option " .. key
             end
         end
-        options[key] = true
-        if FILL_OPTIONS[key] then
-            fill = true
+        local value = vim.trim(chunk:match("=(.*)$") or "")
+        -- `none` (what the template writes) and an emptied placeholder: option off
+        if value ~= "" and value:lower() ~= "none" then
+            options[key] = true
+            if FILL_OPTIONS[key] then
+                fill = true
+            end
         end
     end
 
@@ -451,20 +481,66 @@ end
 local function option_names(options)
     local names = {}
     for key in pairs(options) do
-        if key ~= "delim" then
-            names[#names + 1] = key
-        end
+        names[#names + 1] = key
     end
     table.sort(names)
     return table.concat(names, " ")
 end
 
+-- What each field of `mat(shape; fill=..; ..)` means and how to fill it. `none`
+-- (the template's default) switches the option off: it is the same as not writing it.
+local OPTION_HELP = {
+    shape = "rows x cols: 44 or 3x5 · 44nn names the last row/col n · max 9x9 (99x99 with an option)",
+    fill = "same expression in every cell · i, j = row, column · a_{ij} · none = off",
+    diag = "expression on the diagonal, the other cells get zero · \\lambda_i · none = off",
+    tri = "u or l: keep the upper or lower triangle, the rest is zero · needs fill · none = off",
+    seq = "numbers in row order, START[,STEP]: 1 · 1,2 · 16,-1 · 01 pads zeros · none = off",
+    row = "one row, K:EXPR · K is 2, last, first or 2..3 · last:\\cdots · none = off",
+    col = "one column, K:EXPR · K is 2, last, first or 2..3 · first:\\vdots · none = off",
+    zero = "what the empty cells show, 0 by default · blank = empty cells · none = default",
+}
+
+--- The field of the call the cursor is in: "shape" for the first chunk, else the key
+--- of its `key=value` chunk; nil when that key is not an option yet (still being typed).
+---@param args string what is inside the call, up to the cursor
+---@return string?
+local function current_field(args)
+    local depth, last = 0, 1
+    for i = 1, #args do
+        local c = args:sub(i, i)
+        if c == "(" then
+            depth = depth + 1
+        elseif c == ")" then
+            depth = depth - 1
+        elseif c == ";" and depth == 0 then
+            last = i + 1
+        end
+    end
+    if last == 1 then
+        return "shape"
+    end
+    local key = args:sub(last):match("^%s*(%a+)%s*=")
+    return key and key:lower() or nil
+end
+
 --- The matrix hint as styled chunks.
----@param name string "pmat" or "bmat"
+---@param name string "mat", "matb", ... (see matrix_trigger)
 ---@param args string
 ---@param closed boolean
+---@param in_call boolean the call is written out: a `;` follows the cursor
 ---@return table[]
-local function matrix_hint(name, args, closed)
+local function matrix_hint(name, args, closed, in_call)
+    -- Which field the cursor is in, and what it takes. The shape is also a field of the
+    -- `mat` template, whose call is written out (`;` after the cursor); a call that is
+    -- being typed (`mat(4`) has the summary below instead, with its errors.
+    local field = not closed and current_field(args)
+    if field and OPTION_HELP[field] and (field ~= "shape" or in_call) then
+        return {
+            { "▸ " .. field .. "  ", "Special" },
+            { OPTION_HELP[field], "Comment" },
+        }
+    end
+
     if args == "" then
         return {
             { "▸ ", "DiagnosticHint" },
@@ -491,7 +567,7 @@ local function matrix_hint(name, args, closed)
         return chunks
     end
     chunks[#chunks + 1] = { string.format("  %d×%d", spec.rows, spec.cols), "Comment" }
-    -- `pmat(3x` parses as the legacy 3×3 named `x`, but the user is most
+    -- `mat(3x` parses as the legacy 3×3 named `x`, but the user is most
     -- likely still typing the column count.
     local shape = vim.trim(vim.split(args, ";", { plain = true })[1] or "")
     if shape:match("^%d+[xX]$") or shape:match("^%d+×$") then
@@ -558,20 +634,58 @@ local function inside_matrix(buf, lnum)
     return false
 end
 
+--- The matrix call the text ends in: `mat(`, `matb(`, ... (`mat` plus the letter of
+--- the environment, p when left out). Returns the name, what is inside, and whether
+--- the call is closed by the last character. A call that is open at the end is the
+--- one being typed, or the template with the cursor in one of its placeholders; a word
+--- before it (`format(`, `make_mat(`, `obj.mat(`) is not a trigger.
+---@param before string
+---@return string? name, string? args, boolean closed
+local function matrix_trigger(before)
+    local found_name, found_args, found_closed
+    local init = 1
+    while true do
+        local at, stop, name = before:find("(mat[pbvVBs]?)%(", init)
+        if not at then
+            break
+        end
+        init = stop + 1
+        local prev = before:sub(at - 1, at - 1)
+        if at == 1 or not prev:match("[%w_%.\\]") then
+            local depth, i = 1, stop + 1
+            while i <= #before and depth > 0 do
+                local c = before:sub(i, i)
+                if c == "(" then
+                    depth = depth + 1
+                elseif c == ")" then
+                    depth = depth - 1
+                end
+                i = i + 1
+            end
+            if depth > 0 then
+                found_name, found_args, found_closed = name, before:sub(stop + 1), false
+            elseif i - 1 == #before then
+                found_name, found_args, found_closed = name, before:sub(stop + 1, #before - 1), true
+            end
+        end
+    end
+    return found_name, found_args, found_closed or false
+end
+
 --- Chunks for the current tail, or nil.
 ---@param buf integer
 ---@param before string
 ---@param lnum integer
+---@param after? string the rest of the line, from the cursor (or the selection) on
+---@param only_matrix? boolean visual mode: nothing but the matrix call is hinted
 ---@return table[]?
-local function hint_chunks(buf, before, lnum)
-    local name, args = before:match("([pb]mat)%(([^)]*)$")
-    local closed = false
-    if not name then
-        name, args = before:match("([pb]mat)%(([^)]*)%)$")
-        closed = name ~= nil
-    end
+local function hint_chunks(buf, before, lnum, after, only_matrix)
+    local name, args, closed = matrix_trigger(before)
     if name then
-        return matrix_hint(name, args, closed)
+        return matrix_hint(name, args, closed, (after or ""):find(";", 1, true) ~= nil)
+    end
+    if only_matrix then
+        return nil
     end
 
     local hits = M.matching(vim.bo[buf].filetype, before)
@@ -647,14 +761,27 @@ function M.update()
     if not filetypes[vim.bo[buf].filetype] or vim.b[buf].large_buf then
         return
     end
-    if vim.api.nvim_get_mode().mode:sub(1, 1) ~= "i" then
+    local mode = vim.api.nvim_get_mode().mode:sub(1, 1)
+    if mode ~= "i" and mode ~= "s" and mode ~= "v" then
         return
     end
 
     local pos = vim.api.nvim_win_get_cursor(0)
     local lnum, col = pos[1] - 1, pos[2]
     local line = vim.api.nvim_buf_get_lines(buf, lnum, lnum + 1, false)[1] or ""
-    local chunks = hint_chunks(buf, line:sub(1, col), lnum)
+    -- A placeholder of the `mat` template is selected (UltiSnips selects it, select
+    -- mode; the same goes for a visual selection): the text before the selection says
+    -- which field it is, whichever end the cursor is on and whatever 'selection' is.
+    local upto = col
+    if mode ~= "i" then
+        local other = vim.fn.getpos("v")
+        if other[2] - 1 ~= lnum then
+            M.clear(buf)
+            return
+        end
+        upto = math.min(col, other[3] - 1)
+    end
+    local chunks = hint_chunks(buf, line:sub(1, upto), lnum, line:sub(upto + 1), mode == "v")
 
     local current = drawn[buf]
     if not chunks then
@@ -665,8 +792,18 @@ function M.update()
         return
     end
 
-    local width = math.max(20, vim.api.nvim_win_get_width(0) - vim.fn.strdisplaywidth(line) - 2)
-    local shown, text = clip(chunks, math.min(width, 100))
+    -- The hint goes to the end of the line when it fits there. A long line (the `mat`
+    -- template is 80 cells) leaves no room, and a clipped option help is no help: then
+    -- it is drawn on a line of its own under the cursor line.
+    local info = vim.fn.getwininfo(vim.api.nvim_get_current_win())[1]
+    local total = math.max(20, vim.api.nvim_win_get_width(0) - (info and info.textoff or 0) - 2)
+    local room = total - vim.fn.strdisplaywidth(line)
+    local wanted = 0
+    for _, chunk in ipairs(chunks) do
+        wanted = wanted + vim.fn.strdisplaywidth(chunk[1])
+    end
+    local below = wanted > math.min(math.max(room, 20), 100) and wanted > room
+    local shown, text = clip(chunks, math.min(below and total or math.max(room, 20), 100))
     if text == "" then
         if current then
             vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
@@ -674,18 +811,24 @@ function M.update()
         end
         return
     end
-    if current and current.lnum == lnum and current.col == col and current.text == text then
+    -- The layout is part of the comparison: after a resize the same text may have to
+    -- move between the end of the line and the line under it.
+    if current and current.lnum == lnum and current.col == col and current.text == text and current.below == below then
         return
     end
 
     vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-    vim.api.nvim_buf_set_extmark(buf, ns, lnum, #line, {
-        virt_text = shown,
-        virt_text_pos = "eol",
-        hl_mode = "combine",
-        priority = 10,
-    })
-    drawn[buf] = { lnum = lnum, col = col, text = text }
+    if below then
+        vim.api.nvim_buf_set_extmark(buf, ns, lnum, 0, { virt_lines = { shown }, priority = 10 })
+    else
+        vim.api.nvim_buf_set_extmark(buf, ns, lnum, #line, {
+            virt_text = shown,
+            virt_text_pos = "eol",
+            hl_mode = "combine",
+            priority = 10,
+        })
+    end
+    drawn[buf] = { lnum = lnum, col = col, text = text, below = below }
 end
 
 --- Remove the hint from one buffer (used when leaving insert mode).
@@ -771,6 +914,36 @@ function M.setup()
     vim.api.nvim_create_autocmd({ "TextChangedI", "TextChangedP", "CursorMovedI" }, {
         group = group,
         callback = schedule,
+    })
+    -- A jump of the `mat` template selects the placeholder: UltiSnips goes through
+    -- visual mode into select mode, so the cursor moves while the mode is still `v`;
+    -- the hint is drawn when select mode starts, and again for a move inside it.
+    vim.api.nvim_create_autocmd({ "CursorMoved", "ModeChanged" }, {
+        group = group,
+        callback = function()
+            local mode = vim.api.nvim_get_mode().mode:sub(1, 1)
+            if mode == "s" or mode == "v" then
+                schedule()
+            end
+        end,
+    })
+    -- A narrower window can leave no room at the end of the line (and a wider one makes
+    -- room again): draw the hint of the active window again for its new width.
+    vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+        group = group,
+        callback = function()
+            local mode = vim.api.nvim_get_mode().mode:sub(1, 1)
+            if drawn[vim.api.nvim_get_current_buf()] and (mode == "i" or mode == "s" or mode == "v") then
+                schedule()
+            end
+        end,
+    })
+    vim.api.nvim_create_autocmd("ModeChanged", {
+        group = group,
+        pattern = { "s:n*", "v:n*" },
+        callback = function()
+            M.clear()
+        end,
     })
     vim.api.nvim_create_autocmd({ "InsertLeave", "BufLeave", "WinLeave" }, {
         group = group,

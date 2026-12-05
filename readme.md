@@ -451,19 +451,26 @@ of the current file on the left and the project tree on the right.
 
 ### Matrix snippets
 
-In a math zone, `pmat(34)` + `<C-l>` generates a 3×4 `pmatrix` (`bmat` for
-`bmatrix`); only the first row and first column are seeded, the rest is filled
-from the pattern (an `a_{11}` corner yields `a_{ij}`, three numeric seeds are
-extrapolated with carry and zero padding, `\cdots`/`\vdots` produce the usual
-ellipses, and virtual names come from the trigger or the far labels). When the
-content can be described instead — `pmat(3x5; fill=a_{ij})`, `diag=1`,
-`tri=u`, `seq=1..16`, `row=last:\cdots` — the whole matrix is computed up front
-as plain text, with no tabstops to jump through. While the trigger is typed,
-the end of the line shows the shape and options; inside a seed-mode matrix it
-repeats the filling rule. `;sm` (`:MathHelp`) opens, in a split buffer, the full math snippet
-reference shipped by the vim-snippets fork — every math trigger, not only the
-matrix — including the measured costs and the "do not undo inside a seed-mode
-matrix" caveat; `:MatrixHelp` is kept as an alias.
+Matrices expand in two steps. In a math zone, `mat` + `<C-l>` (or `matb`, `matv`, `matV`,
+`matB`, `mats`: `mat` plus the letter of the environment, p = `pmatrix` when left out) writes
+the call `mat(44nn; fill=none; diag=none; tri=none; seq=none; row=none; col=none; zero=none)`
+with a placeholder for the shape and for every option. `<C-l>` jumps from one to the next and
+the end of the line (or a line under it, when the call is too long) says how the option under
+the cursor is filled and what it means. `none` is "option not written", so options you do not
+need can stay as they are. When the cursor is behind the `)`, whether `<C-l>` got it there or
+`<C-e>`, `<End>` or a motion in normal mode did, `<C-l>` turns the call into the matrix. A
+hand-typed `mat(34)` + `<C-l>` works the same way. There is no `delim=`: the environment is the
+letter in the trigger.
+
+Only the first row and first column of `mat(34)` are seeded, the rest is filled from the
+pattern (an `a_{11}` corner yields `a_{ij}`, three numeric seeds are extrapolated with carry
+and zero padding, `\cdots`/`\vdots` produce the usual ellipses, and virtual names come from the
+shape or the far labels). When the content can be described instead (`fill=a_{ij}`, `diag=1`,
+`tri=u`, `seq=1,2`, `row=last:\cdots`) the whole matrix is computed up front as plain text,
+with no tabstops to jump through. `;sm` (`:MathHelp`) opens, in a split buffer, the full math
+snippet reference shipped by the vim-snippets fork: every math trigger, not only the matrix,
+including the measured costs and the "do not undo inside a seed-mode matrix" caveat;
+`:MatrixHelp` is kept as an alias.
 
 ### Project TODO
 
