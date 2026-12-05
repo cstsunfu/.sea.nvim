@@ -283,6 +283,11 @@ local function refresh(sidebar)
     pcall(function()
         require("util.html_block").compact(state.buf)
     end)
+    -- GFM, which markdown-it follows, splits a table row at every pipe that is not
+    -- escaped, even inside a code span (`lr|` became two cells): escape them in the copy.
+    pcall(function()
+        require("util.md_table").escape_code_pipes(state.buf)
+    end)
     lines = vim.api.nvim_buf_get_lines(state.buf, 0, -1, false)
     vim.bo[state.buf].modified = false
     vim.bo[state.buf].modifiable = false

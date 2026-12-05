@@ -591,6 +591,11 @@ function M._start_preview(bufnr)
         pcall(function()
             require("util.html_block").compact(temp)
         end)
+        -- GFM, which markdown-it follows, splits a table row at every pipe that is not
+        -- escaped, even inside a code span (`lr|` became two cells): escape them in the copy.
+        pcall(function()
+            require("util.md_table").escape_code_pipes(temp)
+        end)
         vim.bo[temp].modifiable = false
         vim.bo[temp].modified = false
     end

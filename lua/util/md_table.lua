@@ -76,6 +76,42 @@ local function split_row(line)
     return cells
 end
 
+--- The row with every unescaped pipe inside a code span written as `\|`.
+--- GFM splits a table row at each pipe that is not escaped, code span or not
+--- (markdown-it in the browser preview follows it; `split_row` above is more
+--- lenient), and turns `\|` back into `|` inside the code. So `` `lr|` `` in a
+--- cell is two cells in the browser and the text `lr|` once escaped.
+---@param line string
+---@return string
+local function escape_row(line)
+    local out, i, last = {}, 1, 1
+    while i <= #line do
+        local b = line:byte(i)
+        if b == 92 then
+            i = i + 2
+        elseif b == 96 then
+            local ticks = line:match("^`+", i)
+            local close = line:find(ticks, i + #ticks, true)
+            while close and line:sub(close + #ticks, close + #ticks) == "`" do
+                close = line:find(ticks, close + #line:match("^`+", close), true)
+            end
+            if close then
+                local from, to = i + #ticks, close - 1
+                out[#out + 1] = line:sub(last, from - 1)
+                out[#out + 1] = line:sub(from, to):gsub("\\?|", "\\|")
+                last = to + 1
+                i = close + #ticks
+            else
+                i = i + #ticks
+            end
+        else
+            i = i + 1
+        end
+    end
+    out[#out + 1] = line:sub(last)
+    return table.concat(out)
+end
+
 --- Alignment of every column, from a delimiter row, or nil when the line is not
 --- one (`---`, `:--`, `--:`, `:-:`).
 ---@param cells sea.md.Cell[]?
@@ -185,6 +221,30 @@ function M.scan(buf)
     end
     scans[buf] = { tick = tick, tables = tables }
     return tables
+end
+
+--- Escape the pipes inside code spans of every table row of `buf`, so a Markdown
+--- parser that follows GFM reads the same cells as `scan`. For the scratch copies
+--- handed to markdown-preview (util.obsidian_preview, util.avante_preview); never
+--- for a buffer the user edits.
+---@param buf number
+function M.escape_code_pipes(buf)
+    for _, t in ipairs(M.scan(buf)) do
+        local lines = vim.api.nvim_buf_get_lines(buf, t.first - 1, t.last, false)
+        local changed = false
+        for n, line in ipairs(lines) do
+            if n ~= 2 then -- the delimiter row has no code
+                local fixed = escape_row(line)
+                if fixed ~= line then
+                    lines[n], changed = fixed, true
+                end
+            end
+        end
+        if changed then
+            vim.api.nvim_buf_set_lines(buf, t.first - 1, t.last, false, lines)
+        end
+    end
+    scans[buf] = nil -- the rows changed; the cached cells describe the old text
 end
 
 --- Set by util.html_block.attach() once it can draw tables. Until then no table
