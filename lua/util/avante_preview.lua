@@ -276,6 +276,14 @@ local function refresh(sidebar)
 
     vim.bo[state.buf].modifiable = true
     vim.api.nvim_buf_set_lines(state.buf, 0, -1, false, lines)
+    -- markdown-preview parses with markdown-it, which ends a raw HTML block at
+    -- the first blank line, while the editor's own renderer (util.html_block)
+    -- reads to the closing tag. Drop blank lines inside a block from the copy so
+    -- a <div>/<svg> diagram in an answer draws the same in both.
+    pcall(function()
+        require("util.html_block").compact(state.buf)
+    end)
+    lines = vim.api.nvim_buf_get_lines(state.buf, 0, -1, false)
     vim.bo[state.buf].modified = false
     vim.bo[state.buf].modifiable = false
     state.turn_count = #anchors

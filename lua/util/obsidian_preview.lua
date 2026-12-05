@@ -584,6 +584,13 @@ function M._start_preview(bufnr)
         local out = transform(table.concat(lines, "\n"), ctx)
         vim.bo[temp].modifiable = true
         vim.api.nvim_buf_set_lines(temp, 0, -1, false, vim.split(out, "\n", { plain = true }))
+        -- markdown-preview parses with markdown-it, which ends a raw HTML block at
+        -- the first blank line; the editor's renderer (util.html_block) reads to the
+        -- closing tag. Drop the blank lines inside a block from the copy so the
+        -- browser draws the same diagram (see util.html_block.compact).
+        pcall(function()
+            require("util.html_block").compact(temp)
+        end)
         vim.bo[temp].modifiable = false
         vim.bo[temp].modified = false
     end
