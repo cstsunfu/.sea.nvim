@@ -83,6 +83,7 @@ if vim.g.feature_groups["enhance"] == true then
         ["avante"] = { enabled = not vim.g.herdr_plugin }, -- off inside herdr plugins: its <leader>a maps clash with herdr-nvim
         ["herdr_nvim"] = { enabled = vim.g.herdr_plugin }, -- only in nvim started by a herdr plugin
         ["claude_code"] = { enabled = false },
+        ["snacks"] = { enabled = true }, -- image module only; LaTeX math in Markdown
         ["codecompanion"] = { enabled = true },
         ["session"] = { enabled = true },
         ["session_auto"] = { enabled = true },

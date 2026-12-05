@@ -117,6 +117,73 @@ export NO_LOLCAT=1
 No extra dependency is needed: the frecency database uses the pure-Lua `v2`
 backend stored under `:echo stdpath('state')` (`file_frecency_v2.bin`).
 
+### Markdown images (LaTeX and Mermaid)
+
+In terminals that implement the Kitty graphics protocol (kitty, ghostty,
+wezterm, or a multiplexer that forwards the underlying terminal's
+capabilities), `lua/configure/snacks.lua` renders `$...$` / `\(...\)` inline
+formulas, `$$...$$` / `\[...\]` display formulas, fenced `math` blocks and
+fenced `mermaid` blocks as images. Formulas are typeset by
+`lua/util/latex_math.lua`, which follows the
+[claude-latex-math](https://github.com/atomashevic/claude-latex-math) plugin:
+every formula is rendered at one fixed scale (an 11pt line is exactly one
+terminal row), inline formulas are set in text style with their baseline on the
+text's, and each picture is padded to whole terminal cells, so nothing is
+rescaled by the terminal. Only formulas made of known math commands are
+typeset (the allowlist is the plugin's, 760 commands and 57 environments);
+anything else, such as `\input{...}` or a macro definition, stays source text.
+Prices such as `$5 and $10` are not math. For KaTeX output open the browser
+preview (`;mp`). Formulas are set in the bold math fonts (crisper on a dark
+background; set `require('util.latex_math').look.weight = 'normal'` for the
+plain weight) and take the editor's text colour; when that colour is too close
+to the background they use a readable light or dark neutral instead, and a
+colour scheme or background change redraws the whole page in the new colour.
+CJK text inside `\text{...}` is drawn with a system CJK font (PingFang,
+Hiragino, Noto CJK, WenQuanYi, ...); without one the formula stays source text.
+Rendering is asynchronous and kept light for machines that run other
+resident tasks: formulas are typeset in batches (one `latex`/`dvipng`/ImageMagick
+process for up to 200 formulas), one batch at a time, at background priority,
+visible formulas first and the rest of the buffer in the background; a buffer
+with more than 500 formulas is not rendered, and a formula is typeset once and
+then read from the cache (`stdpath('cache')/latex-math`). Both limits can be
+changed with `require('util.latex_math').limits`. Editing never waits for it. Everything is
+optional: without the tools below formulas stay source text, and nothing else
+changes.
+
+- LaTeX: `latex`, `dvipng` and `kpsewhich` from TeX Live / TinyTeX with the
+  packages `amsmath`, `amssymb`, `mathtools`, `bm` and `preview`, plus
+  ImageMagick (`magick`, or `convert` for version 6). No Ghostscript needed.
+- Mermaid: `mmdc` from `@mermaid-js/mermaid-cli`. A diagram is drawn as wide
+  as the text area; the fence says otherwise, e.g. ```` ```mermaid width=60% ````,
+  ```` ```mermaid width=80 ```` (cells) or ```` ```mermaid fit ```` (natural size).
+  A diagram that cannot be rendered keeps its source and shows the reason after
+  the opening fence. A buffer with more than 40 diagrams is left as source. By default a diagram is at most 70% of the window height, so a tall vertical flowchart is drawn narrower; an explicit `width=` or `fit` is not limited. Diagrams use the colours of the editor.
+
+```bash
+npm install -g @mermaid-js/mermaid-cli
+```
+
+  mermaid-cli uses Puppeteer. Either let it download Chromium, or point it at
+  an existing browser and skip the download:
+
+```bash
+PUPPETEER_SKIP_DOWNLOAD=1 npm install -g @mermaid-js/mermaid-cli
+export PUPPETEER_EXECUTABLE_PATH="/path/to/chrome"
+```
+
+Put the export in your shell profile or a machine-local file (for example
+`~/.local.sh` when using the dotfiles), not in a shared config: the path only
+exists on machines where the browser is installed. Processes that were already
+running before the export (terminal multiplexers, long-lived sessions) keep
+their old environment; restart them or start Neovim from a new shell to pick
+the variable up.
+
+HTML blocks (a line that starts with `<div`, `<svg` or `<table`, up to the line that closes it) are drawn as pictures too. A headless Chrome (`PUPPETEER_EXECUTABLE_PATH`, `CHROME_PATH`, or `google-chrome` / `chromium` in PATH) lays the block out at the text width (at most 900 CSS px) and the picture is padded to whole cells, so Chinese text, CSS and inline `<svg>` look as in a browser. Blocks with scripts, frames or forms stay source text, and the page is rendered without script or network access. This needs ImageMagick like the formulas; without Chrome nothing changes. A buffer with more than 40 blocks is left as source.
+
+The plugin is only loaded when the terminal advertises Kitty graphics support
+(`KITTY_*`, `WEZTERM_PANE`, `GHOSTTY_RESOURCES_DIR`, `TERM_PROGRAM` or `TERM`);
+there is no editor-specific switch and no hard-coded tool path.
+
 ### AI assistant (avante / CodeCompanion)
 
 Both use the same OpenAI-compatible provider, configured through the
