@@ -36,6 +36,18 @@ local TIMEOUT_MS = 30000
 -- any other formula simply stays source text.
 local allowed = require("util.latex_math_commands")
 
+-- Shorthand the math snippets write and the browser preview (KaTeX) knows, but
+-- plain LaTeX does not: \N \Z \R and \bra \ket \braket. They are defined by
+-- `document` below, never by the formula, so they do not open the door to a macro
+-- of the author's. \braket takes `{a|b}` (KaTeX) or `{a}{b}` (physics).
+local OWN_MACROS = { N = true, Z = true, R = true, bra = true, ket = true, braket = true }
+local OWN_PREAMBLE = {
+    [[\providecommand{\N}{\mathbb{N}}\providecommand{\Z}{\mathbb{Z}}\providecommand{\R}{\mathbb{R}}]],
+    [[\providecommand{\bra}[1]{\langle #1|}\providecommand{\ket}[1]{|#1\rangle}]],
+    [[\makeatletter\providecommand{\braket}[1]{\langle #1\@ifnextchar\bgroup{\sea@braketii}{\rangle}}]]
+        .. [[\providecommand{\sea@braketii}[1]{|#1\rangle}\makeatother]],
+}
+
 --- Why a formula is refused, or nil when it uses only allowed commands.
 local function refusal(tex)
     -- TeX turns ^^ and what follows into another character before reading commands
@@ -48,7 +60,7 @@ local function refusal(tex)
         if not s then
             return
         end
-        if not allowed.commands[name] then
+        if not allowed.commands[name] and not OWN_MACROS[name] then
             return BS .. name .. " is not a math command"
         end
         if name == "begin" or name == "end" then
@@ -558,6 +570,7 @@ local function document(mode, jobs)
         [[\setlength{\mathindent}{0pt}\pagestyle{empty}]],
         [[\makeatletter\renewcommand{\tagform@}[1]{}\makeatother]],
     }
+    vim.list_extend(lines, OWN_PREAMBLE)
     if jobs[1].weight == "bold" then
         lines[#lines + 1] = [[\AtBeginDocument{\boldmath}]]
     end
