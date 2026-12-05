@@ -139,6 +139,81 @@ and `util.vault_search.pick()` warns instead of failing.
 
 `headlines.nvim` is disabled (feature-frozen upstream). The custom markdown treesitter query lives in `lua/util/markdown_query.lua` and is installed by `configure/tree_sitter.lua`; markview rewrites the global markdown query when it attaches, so `configure/avante.lua` puts it back afterwards. Never inline that query again in two places.
 
+### Math snippets (vim-snippets fork: `UltiSnips/added_texmath.snippets`, `pythonx/sea_matrix.py`)
+
+The math quick-input layer lives in the vim-snippets fork at
+`~/.local/share/nvim/lazy/vim-snippets` (remote `cstsunfu/vim-snippets`), not in
+this repository: `UltiSnips/added_texmath.snippets` is the shared math layer
+that tex, markdown and vimwiki reach through `extends`, `pythonx/sea_matrix.py`
+is the matrix engine, `pythonx/test_sea_matrix.py` its tests, and `docs/math.md`
+the full catalog (environments, fractions, vectors, operators, Greek letters,
+autotriggers, matrices) plus the list of fork fixes. Do not recreate
+`UltiSnips/`, `pythonx/` or `docs/matrix.md` here.
+
+`pmat(SPEC)` / `bmat(SPEC)` in a math zone (tex, markdown, vimwiki) generate a
+matrix; the trigger regex is
+`pmat\(([^()]*(?:\([^()]*\)[^()]*)*)\)` (one level of nested parentheses, only
+the trigger ending at the cursor), and `post_jump` calls
+`sea_matrix.generate_matrix(prefix, snip)`. There are two modes:
+
+- **Seed mode** (`pmat(44)`, `pmat(44mn)`, `pmat(3x5)`): clears the line and
+  `expand_anon`s a snippet whose first row/column are seeds and whose interior
+  cells are `!p` blocks running `generate_matrix_element` (dots and their
+  `\dots`/`\ldots` synonyms, virtual names given in the trigger or inferred
+  from the far labels, whole-number extrapolation with carry and zero padding,
+  the `X_{11}` family). Shapes above 9×9 need fill mode.
+- **Named shapes are symbolic for every fill option**: a virtual name after the
+  shape (`44m`, `44mn`) names the last row/column and puts `\vdots`/`\cdots`/`\ddots`
+  before it (3 or more positions), and `i`/`j` in `fill`/`diag`/`row`/`col` stand for
+  the labels of the cell (numbers, but the name at the last position). So
+  `pmat(44; fill=0; diag=\lambda)`, `44m` (square, the diagonal reaches the corner)
+  and `44mn` (m×n, the corner is not diagonal) give three different matrices;
+  `fill=a` is shorthand for `fill=a_{ij}` with names, and `seq=` ignores them.
+- **Fill mode** (`fill=`, `diag=`, `tri=`, `seq=`, `row=`, `col=`, `zero=`,
+  `delim=`): the whole matrix is computed up front and written as plain text —
+  no tabstops, no snippet state, no jump cost. Up to 99×99. `i`/`j` in
+  expressions are placeholders (`ij` → `12`, `\imath`/`\jmath` for literals).
+  Precedence: row/col overrides (later option wins, single index or inclusive
+  range `row=2..3:`), then `diag`, then the body (`fill` and `seq` are
+  mutually exclusive); `tri` and an explicitly written `zero=` shape the
+  rest. `seq` needs a step pointing at the end value (an omitted step follows
+  the direction). An invalid spec is reported and the `pmat(...)` text is
+  restored, not lost.
+
+`pmat` / `bmat` without parentheses are the fork's manual matrices: the
+selection (or a tabstop) becomes the body, spaces split cells and rows are
+joined with `\\`. The fork also deduplicated the upstream snippets (one `bmat`,
+one `frac`, one `eqnn`/`eqa`/`eqann`), added `context "math()"` to the
+math-only triggers and fixed the undefined Greek capitals and dot macros; the
+list is section 11 of `docs/math.md`.
+
+Other triggers of the fork that need care when changed: **`x|` / `|x`** (bra, ket; `<x|` and `|x>` still work) are regex snippets with a symbol pattern (letters and digits, `\command`, one subscript) so `|x|` and `lr|` are left alone; `q`/`f` inside become `\psi`/`\phi` and commands are kept. **`lr(` `lr[` `lr{`** carry a `post_expand` (`drop_pair_closer`, defined in the file's `global !p`) that removes the closer an auto-pair plugin typed (`lr(` is typed as `lr()`), only when the line has more closers than openers; it must call `snip.cursor.preserve()` because it edits the cursor line (UltiSnips raises otherwise, and the expansion is lost). **`pi` / `Pi`** share the function-name snippet (`sin`, `cos`, ...); **`Atp`**, `(A+B)tp`, `\alpha tp` give `^{\top}` (a bare symbol, a `\command` with an optional argument, or a bracket group, never the tail of a word).
+
+`util/math_hint.lua` (wired from `configure/ultisnips.lua`) reads the fork's
+snippet files from the runtimepath, resolves `extends` for the current
+filetype and draws the end-of-line hint (trigger, description, body preview,
+matrix shape/mode, or the parse error) while the trigger is typed, and inside a
+generated matrix; `:MathHelp` / `;sm` opens `docs/math.md` in a vertical split (the real file, read-only, reused when already shown, `q` closes it)
+(`:MatrixHelp` is an alias). The matrix engine is a pure module:
+`cd ~/.local/share/nvim/lazy/vim-snippets && python3 pythonx/test_sea_matrix.py`
+runs its unit and differential tests without Neovim (the differential part
+compares with the old `snippet_helpers.generate_matrix_element`).
+
+Performance is inherent to seed mode: every cell is a tabstop and UltiSnips
+re-runs **all** `!p` blocks on every jump (measured 24 calls per jump for a
+5×5; 9×9 takes ~4.2 s across 81 jumps at ~52 ms each). Keep generated
+matrices at 6×6 or smaller when filling them interactively; prefer fill mode
+when the content is expressible, and do not copy this tabstop-per-cell design
+into new snippets.
+
+**Never undo an expansion while still in that snippet.** Undoing leaves
+UltiSnips believing it is still in the snippet; the next `<C-l>`/`<C-h>`
+raises `Index out of bounds` and dumps a 40-line traceback into the buffer,
+and a re-expansion silently fails (verified headless: only the bare spec
+text remains because `post_jump` never runs). Undo and then reload (`:e!`)
+or switch buffers; do not press the snippet keys. Fill-mode output is plain
+text and is safe to undo after leaving insert mode.
+
 ### Avante (`configure/avante.lua`)
 
 Heavily customised, all via monkeypatches inside the plugin config:
@@ -192,7 +267,7 @@ When nvim is started by a herdr plugin (`HERDR_PLUGIN_ROOT` or `HERDR_PLUGIN_CON
 | `lua/core/` | Initialization, vim settings, plugin loader, keymap system |
 | `lua/configure/` | One file per plugin (120+ configs) |
 | `lua/configure/lsp_config/` | LSP server definitions and default LSP settings |
-| `lua/util/` | Helpers: `global` (large buffers, misc), `highlight`, `project`, `recent`, `markdown_query`, path/json utils |
+| `lua/util/` | Helpers: `global` (large buffers, misc), `highlight`, `project`, `recent`, `markdown_query`, `math_hint` (math snippet hints), path/json utils |
 | `lua/hack/` | Custom features (Pomodoro timer) |
 | `ftplugin/` | Filetype-specific settings (lua, python, vimwiki) |
 | `readme.md` | User-facing documentation (tracked; keep it in sync with keymaps) |

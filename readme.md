@@ -449,6 +449,22 @@ of the current file on the left and the project tree on the right.
 
 ![Markdown and Vimwiki](./pic/markdown.png)
 
+### Matrix snippets
+
+In a math zone, `pmat(34)` + `<C-l>` generates a 3×4 `pmatrix` (`bmat` for
+`bmatrix`); only the first row and first column are seeded, the rest is filled
+from the pattern (an `a_{11}` corner yields `a_{ij}`, three numeric seeds are
+extrapolated with carry and zero padding, `\cdots`/`\vdots` produce the usual
+ellipses, and virtual names come from the trigger or the far labels). When the
+content can be described instead — `pmat(3x5; fill=a_{ij})`, `diag=1`,
+`tri=u`, `seq=1..16`, `row=last:\cdots` — the whole matrix is computed up front
+as plain text, with no tabstops to jump through. While the trigger is typed,
+the end of the line shows the shape and options; inside a seed-mode matrix it
+repeats the filling rule. `;sm` (`:MathHelp`) opens, in a split buffer, the full math snippet
+reference shipped by the vim-snippets fork — every math trigger, not only the
+matrix — including the measured costs and the "do not undo inside a seed-mode
+matrix" caveat; `:MatrixHelp` is kept as an alias.
+
 ### Project TODO
 
 ![Project TODO](./pic/project_todo.png)
@@ -484,6 +500,8 @@ Frequently used mappings:
 | `;f.` | Reveal the current file in the tree |
 | `;ss` | Save current buffer |
 | `;sa` | Save all buffers |
+| `;qw` | Write every modified buffer, then quit all (was a plain `:qa`) |
+| `;sm` | Math snippet reference (vim-snippets `docs/math.md`) |
 | `;=` | Format current buffer or selection |
 | `;aa` | Toggle Avante |
 | `;ap` | Preview the Avante conversation in the browser |
