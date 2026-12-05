@@ -8,6 +8,32 @@ plugin.core = {
 
     config = function() -- Specifies code to run after this plugin is loaded
         require("hlslens").setup()
+
+        -- emcl.nvim edits the command line from <expr> mappings, and hlslens
+        -- reacts to CmdlineChanged synchronously inside that mapping, where the
+        -- nearest-match float cannot be opened or updated: E565 "Not allowed to
+        -- change text or change window". Defer the handler one tick so the
+        -- rendering happens outside the mapping's textlock. Keep the guards:
+        -- the scheduled callback can run after CmdlineLeave (attached=false,
+        -- parser=nil) or after :HlSearchLensDisable (debouncedSearch=nil), and
+        -- an upstream rename of onChanged must not turn into a nil call.
+        local cmdline = require("hlslens.cmdline")
+        if type(cmdline.onChanged) == "function" then
+            local on_changed = cmdline.onChanged
+            cmdline.onChanged = function(self)
+                vim.schedule(function()
+                    if
+                        self.attached
+                        and self.parser
+                        and self.debouncedSearch
+                        and vim.fn.getcmdtype() ~= ""
+                    then
+                        on_changed(self)
+                    end
+                end)
+            end
+        end
+
         local timer = vim.uv.new_timer()
         timer:start(
             vim.g.after_schedule_time_start + 100,
