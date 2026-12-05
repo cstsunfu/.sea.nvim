@@ -1,5 +1,17 @@
 local global_mapping = {}
 
+-- The save key doubles as "confirm" inside a prompt. dressing.nvim's
+-- vim.ui.input (used by e.g. herdr-nvim's <leader>ac comment box) opens a
+-- 'nofile' floating buffer, where :w raises E382 and <CR> is the real submit
+-- key. Treat the editor-wide save key as Enter there instead of failing.
+_G.save_buffer_or_confirm = function()
+    if vim.bo.filetype == "DressingInput" and package.loaded["dressing.input"] then
+        require("dressing.input").confirm()
+        return
+    end
+    vim.cmd("write")
+end
+
 local used = {
     n = {},
     v = {},
@@ -261,7 +273,7 @@ global_mapping.register({
 global_mapping.register({
     mode = "n",
     key = { "<leader>", "q", "w" },
-    action = ":qa<cr>",
+    action = ":wqa<cr>",
     short_desc = "Directly Quit After Write",
 })
 
@@ -346,7 +358,7 @@ global_mapping.register({
 global_mapping.register({
     mode = "n",
     key = { "<leader>", "s", "s" },
-    action = ":w<cr>",
+    action = "<cmd>lua _G.save_buffer_or_confirm()<cr>",
     short_desc = "Save Current Buffer",
 })
 
@@ -662,7 +674,7 @@ global_mapping.register({
 global_mapping.register({
     mode = "i",
     key = { "<C-S>" },
-    action = "<esc>:w<CR>",
+    action = "<esc><cmd>lua _G.save_buffer_or_confirm()<cr>",
     short_desc = "Save",
 })
 global_mapping.register({
