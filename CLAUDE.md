@@ -315,6 +315,7 @@ When nvim is started by a herdr plugin (`HERDR_PLUGIN_ROOT` or `HERDR_PLUGIN_CON
 | `lua/hack/` | Custom features (Pomodoro timer) |
 | `ftplugin/` | Filetype-specific settings (lua, python, vimwiki) |
 | `readme.md` | User-facing documentation (tracked; keep it in sync with keymaps) |
+| `docs/markdown_pictures.md` | User-facing details of the Markdown pictures (formulas, diagrams, cards, tables, Excalidraw); `readme.md` keeps only a short summary and links here |
 | `lazy-lock.json` | Plugin version lockfile (git-ignored in this repository) |
 
 ## Notes
